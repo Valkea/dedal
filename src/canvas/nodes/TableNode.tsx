@@ -1,7 +1,7 @@
 import { Handle, Position, type NodeProps, type Node } from '@xyflow/react';
 import { KeyRound, Link2, Lock, MessageSquareText } from 'lucide-react';
 import { memo } from 'react';
-import type { ChangeKind } from '../../analysis/diff';
+import type { AbsentColumns, ChangeKind, FieldChange } from '../../analysis/diff';
 import type { Schema, Table } from '../../model/types';
 import { CARD_W, cardHeight, type Detail, visibleColumns } from '../../layout/geometry';
 import { baseTypeName, extensionForType } from '../../sql/pg';
@@ -22,8 +22,10 @@ export interface TableNodeData extends Record<string, unknown> {
   lit?: boolean;
   diff?: ChangeKind;
   colDiff?: Map<string, ChangeKind>;
+  /** Column id → what changed on it in the comparison, as older → newer values. */
+  colChanges?: Map<string, FieldChange[]>;
   /** Columns only the other side of the comparison has. */
-  absentCols?: { kind: ChangeKind; count: number };
+  absentCols?: AbsentColumns;
   /** A table only the compared version has: shown, but not part of the drawing. */
   ghost?: boolean;
   issues?: { errors: number; warnings: number; infos: number };
@@ -113,7 +115,7 @@ function GhostHandles({ columns }: { columns: { id: string }[] }) {
 }
 
 function TableNodeImpl({ data, selected }: NodeProps<TableNodeType>) {
-  const { table, schema, detail, groupColor, fkCols, portals, hub, enumNames, faded, lit, diff, colDiff, issues, selectedColumn, absentCols, ghost } = data;
+  const { table, schema, detail, groupColor, fkCols, portals, hub, enumNames, faded, lit, diff, colDiff, colChanges, issues, selectedColumn, absentCols, ghost } = data;
   const cols = visibleColumns(table, schema, detail);
   const hidden = table.columns.length - cols.length;
   const accent = table.color ?? groupColor ?? 'var(--accent)';
@@ -165,7 +167,14 @@ function TableNodeImpl({ data, selected }: NodeProps<TableNodeType>) {
         </span>
         <span className="tcard-badges">
           {diff && <span className={`badge badge-${diff}`}>{DIFF_LABEL[diff]}</span>}
-          {absentCols && <span className={`badge badge-${absentCols.kind}`}>{absentCols.kind === 'added' ? '+' : '−'}{absentCols.count} col</span>}
+          {absentCols && (
+            <span
+              className={`badge badge-${absentCols.kind}`}
+              title={`${absentCols.kind === 'added' ? 'Only in the newer version' : 'Dropped in the newer version'}: ${absentCols.columns.map((c) => c.name).join(', ')}`}
+            >
+              {absentCols.kind === 'added' ? '+' : '−'}{absentCols.columns.length} col
+            </span>
+          )}
           {table.status && <span className={`badge badge-${table.status}`}>{table.status}</span>}
           {issues && issues.errors > 0 && <span className="badge badge-err" title="Schema errors">{issues.errors}</span>}
           {issues && issues.warnings > 0 && <span className="badge badge-warn" title="Schema warnings">{issues.warnings}</span>}
@@ -187,6 +196,8 @@ function TableNodeImpl({ data, selected }: NodeProps<TableNodeType>) {
               c.default ? `DEFAULT ${c.default}` : '',
               c.check ? `CHECK (${c.check})` : '',
               c.comment ? `\n${c.comment}` : '',
+              cd === 'changed' && colChanges?.get(c.id) ? `\nChanged: ${colChanges.get(c.id)!.map((x) => `${x.field} ${x.before} → ${x.after}`).join(', ')}` : '',
+              cd === 'added' ? '\nOnly in the newer version' : cd === 'removed' ? '\nDropped in the newer version' : '',
             ]
               .filter(Boolean)
               .join(' ');

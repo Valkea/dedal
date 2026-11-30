@@ -40,9 +40,17 @@ export interface SchemaDiff {
 export interface DiffMarks {
   tables: Map<string, ChangeKind>;
   columns: Map<string, ChangeKind>;
+  /** column id → what changed on it, as older → newer values (changed columns only). */
+  colChanges: Map<string, FieldChange[]>;
   relations: Map<string, ChangeKind>;
   /** table id → columns only the other side has: removed ones on the newer side, added ones on the older. */
-  absentCols: Map<string, { kind: ChangeKind; count: number }>;
+  absentCols: Map<string, AbsentColumns>;
+}
+
+/** Columns of a drawn table that only the other version has, drawn struck at the foot of its card. */
+export interface AbsentColumns {
+  kind: ChangeKind;
+  columns: Column[];
 }
 
 /** One end of a foreign key of a ghost table: the ghost itself, or the drawn table it points to or from. */
@@ -81,7 +89,67 @@ function columnDetails(a: Column, b: Column): string[] {
   return d;
 }
 
-const idxSig = (i: Index) => `${i.unique}|${i.method ?? ''}|${i.columns.join(',')}|${i.where ?? ''}`;
+/** One property of a column that differs, as it reads in the older and in the newer version. */
+export interface FieldChange {
+  field: string;
+  before: string;
+  after: string;
+}
+
+export function columnFieldChanges(a: Column, b: Column): FieldChange[] {
+  const out: FieldChange[] = [];
+  const push = (field: string, before: string, after: string) => before !== after && out.push({ field, before, after });
+  push('type', a.type, b.type);
+  push('null', a.nullable ? 'NULL' : 'NOT NULL', b.nullable ? 'NULL' : 'NOT NULL');
+  push('default', a.default ?? '∅', b.default ?? '∅');
+  push('unique', a.unique ? 'UNIQUE' : 'not UNIQUE', b.unique ? 'UNIQUE' : 'not UNIQUE');
+  push('primary key', a.pk ? 'PRIMARY KEY' : 'not PK', b.pk ? 'PRIMARY KEY' : 'not PK');
+  push('check', a.check ?? '∅', b.check ?? '∅');
+  push('comment', a.comment ?? '∅', b.comment ?? '∅');
+  return out;
+}
+
+/** A column of either version, for showing both versions of a table as one list. */
+export interface MergedColumn {
+  name: string;
+  kind: ChangeKind | 'same';
+  base?: Column;
+  current?: Column;
+  changes: FieldChange[];
+}
+
+/**
+ * Every column of both versions of a table in one list: the newer version's order, with the columns
+ * it dropped put back where they stood in the older one.
+ */
+export function mergedColumns(base: Table | undefined, current: Table | undefined): MergedColumn[] {
+  const older = base?.columns ?? [];
+  const newer = current?.columns ?? [];
+  const inNewer = new Set(newer.map((c) => c.name));
+  const out: MergedColumn[] = [];
+  let bi = 0;
+  const flushRemoved = (until: number) => {
+    for (; bi < until; bi++) {
+      const c = older[bi];
+      if (!inNewer.has(c.name)) out.push({ name: c.name, kind: 'removed', base: c, changes: [] });
+    }
+  };
+  for (const c of newer) {
+    const at = older.findIndex((x) => x.name === c.name);
+    if (at < 0) {
+      out.push({ name: c.name, kind: 'added', current: c, changes: [] });
+      continue;
+    }
+    flushRemoved(at);
+    bi = Math.max(bi, at + 1);
+    const changes = columnFieldChanges(older[at], c);
+    out.push({ name: c.name, kind: changes.length ? 'changed' : 'same', base: older[at], current: c, changes });
+  }
+  flushRemoved(older.length);
+  return out;
+}
+
+const idxSig = (i: Index) =>`${i.unique}|${i.method ?? ''}|${i.columns.join(',')}|${i.where ?? ''}`;
 
 export function diffSchemas(base: Schema, current: Schema): SchemaDiff {
   const out: SchemaDiff = {
@@ -146,19 +214,22 @@ export function diffSchemas(base: Schema, current: Schema): SchemaDiff {
 }
 
 export function diffMarks(diff: SchemaDiff, side: 'base' | 'current'): DiffMarks {
-  const m: DiffMarks = { tables: new Map(), columns: new Map(), relations: new Map(), absentCols: new Map() };
+  const m: DiffMarks = { tables: new Map(), columns: new Map(), colChanges: new Map(), relations: new Map(), absentCols: new Map() };
   const absent: ChangeKind = side === 'current' ? 'removed' : 'added';
   for (const t of diff.tables) {
     const own = t[side];
     if (!own) continue;
     m.tables.set(own.id, t.kind);
-    let count = 0;
+    const columns: Column[] = [];
     for (const c of t.columns) {
       const col = c[side];
-      if (col) m.columns.set(col.id, c.kind);
-      else count++;
+      if (!col) columns.push((c.current ?? c.base)!);
+      else {
+        m.columns.set(col.id, c.kind);
+        if (c.base && c.current) m.colChanges.set(col.id, columnFieldChanges(c.base, c.current));
+      }
     }
-    if (count) m.absentCols.set(own.id, { kind: absent, count });
+    if (columns.length) m.absentCols.set(own.id, { kind: absent, columns });
   }
   for (const r of side === 'current' ? diff.relationsAdded : diff.relationsRemoved) m.relations.set(r.rel.id, side === 'current' ? 'added' : 'removed');
   return m;

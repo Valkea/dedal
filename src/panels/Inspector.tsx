@@ -12,7 +12,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { uid } from '../model/ids';
 import { NOTE_COLORS, PALETTE } from '../model/palette';
 import type { Column, FkAction, Schema, Table } from '../model/types';
@@ -24,6 +24,7 @@ import { useStore } from '../store/store';
 import { copyText } from '../util/files';
 import { CodeEditor } from './CodeEditor';
 import { IssueRow } from './IssueRow';
+import { AbsentColumn, AbsentIndex, AbsentRel, ColumnDiffNote, CompareBanner, OtherValue, PresenceNote, useTableCompare } from './TableCompare';
 import { type TypeGroup, TypePicker } from './TypePicker';
 import { useFly as useCameraFly } from './useFly';
 
@@ -174,6 +175,7 @@ function TableInspector({ id, columnId }: { id: string; columnId?: string }) {
   const [fkTarget, setFkTarget] = useState('');
   const [fresh, setFresh] = useState<string | null>(null); // column just added: its type picker takes the focus
   const issues = useIssues().filter((i) => i.tableId === id);
+  const cmp = useTableCompare(id);
   const listRef = useRef<HTMLDivElement>(null);
   const quickRef = useRef<HTMLInputElement>(null);
 
@@ -197,6 +199,7 @@ function TableInspector({ id, columnId }: { id: string; columnId?: string }) {
 
   const outgoing = schema.relations.filter((r) => r.from.table === id);
   const incoming = schema.relations.filter((r) => r.to.table === id && r.from.table !== id);
+  const otherIncoming = cmp?.otherRels.filter((r) => !r.outgoing) ?? [];
   const fkCols = new Set(outgoing.flatMap((r) => r.from.columns));
   const tname = (tid: string) => schema.tables.find((t) => t.id === tid)?.name ?? '?';
   const cname = (tid: string, cid: string) => schema.tables.find((t) => t.id === tid)?.columns.find((c) => c.id === cid)?.name ?? '?';
@@ -297,6 +300,7 @@ function TableInspector({ id, columnId }: { id: string; columnId?: string }) {
         <div className="row">
           <input className="input title-input grow" value={table.name} onChange={(e) => upd((t) => void (t.name = e.target.value), `tname-${id}`)} spellCheck={false} />
         </div>
+        {cmp && <CompareBanner cmp={cmp} />}
         <div className="row wrap">
           <select className="input grow" value={table.groupId ?? ''} onChange={(e) => upd((t) => void (t.groupId = e.target.value || undefined))}>
             <option value="">No group</option>
@@ -342,6 +346,9 @@ function TableInspector({ id, columnId }: { id: string; columnId?: string }) {
           value={table.comment ?? ''}
           onChange={(e) => upd((t) => void (t.comment = e.target.value || undefined), `tcomment-${id}`)}
         />
+        {cmp?.td?.commentChanged && (
+          <OtherValue cmp={cmp} change={{ field: 'comment', before: cmp.td.base!.comment || '∅', after: cmp.td.current!.comment || '∅' }} />
+        )}
 
         {issues.length > 0 && (
           <>
@@ -376,10 +383,15 @@ function TableInspector({ id, columnId }: { id: string; columnId?: string }) {
           {table.columns.map((c, i) => {
             const open = openCol === c.id;
             const en = schema.enums.find((e) => e.name === c.type.replace(/\[\]$/, ''));
+            const row = cmp?.byCol.get(c.id);
+            const ch = (field: string) => row?.changes.find((x) => x.field === field);
+            const dif = (field: string) => (ch(field) ? 'is-diff' : '');
             return (
-              <div key={c.id} className={`col ${open ? 'is-open' : ''} ${columnId === c.id ? 'is-target' : ''}`} data-ins-col={c.id}>
+              <Fragment key={c.id}>
+              {cmp?.absentBefore.get(c.id)?.map((r) => <AbsentColumn key={`absent-${r.name}`} cmp={cmp} row={r} />)}
+              <div className={`col ${open ? 'is-open' : ''} ${columnId === c.id ? 'is-target' : ''} ${row && row.kind !== 'same' ? `cmp-${row.kind}` : ''}`} data-ins-col={c.id}>
                 <div className="col-row">
-                  <button className={`icon-btn sm ${c.pk ? 'pk-on' : 'muted'}`} title="Primary key" onClick={() => updCol(c.id, (x) => { x.pk = !x.pk; if (x.pk) x.nullable = false; })}>
+                  <button className={`icon-btn sm ${c.pk ? 'pk-on' : 'muted'} ${dif('primary key')}`} title="Primary key" onClick={() => updCol(c.id, (x) => { x.pk = !x.pk; if (x.pk) x.nullable = false; })}>
                     <KeyRound size={13} />
                   </button>
                   <input className="ghost-input mono col-name" value={c.name} spellCheck={false} onChange={(e) => {
@@ -391,7 +403,7 @@ function TableInspector({ id, columnId }: { id: string; columnId?: string }) {
                     }, `cname-${c.id}`);
                   }} />
                   <TypePicker
-                    className={`ghost-input mono col-type ${fkCols.has(c.id) ? 'is-fk' : en ? 'is-enum' : ''}`}
+                    className={`ghost-input mono col-type ${fkCols.has(c.id) ? 'is-fk' : en ? 'is-enum' : ''} ${dif('type')}`}
                     value={c.type}
                     groups={typeGroups}
                     autoFocus={fresh === c.id}
@@ -401,16 +413,17 @@ function TableInspector({ id, columnId }: { id: string; columnId?: string }) {
                       quickRef.current?.focus();
                     }}
                   />
-                  <button className={`flag ${!c.nullable ? 'is-on' : ''}`} title="NOT NULL" onClick={() => updCol(c.id, (x) => void (x.nullable = !x.nullable))}>
+                  <button className={`flag ${!c.nullable ? 'is-on' : ''} ${dif('null')}`} title="NOT NULL" onClick={() => updCol(c.id, (x) => void (x.nullable = !x.nullable))}>
                     NN
                   </button>
-                  <button className={`flag ${c.unique ? 'is-on' : ''}`} title="UNIQUE" onClick={() => updCol(c.id, (x) => void (x.unique = !x.unique))}>
+                  <button className={`flag ${c.unique ? 'is-on' : ''} ${dif('unique')}`} title="UNIQUE" onClick={() => updCol(c.id, (x) => void (x.unique = !x.unique))}>
                     U
                   </button>
                   <button className="icon-btn sm" onClick={() => setOpenCol(open ? null : c.id)} title="More">
                     {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                   </button>
                 </div>
+                {cmp && row && <ColumnDiffNote cmp={cmp} row={row} />}
                 {open && (
                   <div className="col-more">
                     {en && (
@@ -441,11 +454,13 @@ function TableInspector({ id, columnId }: { id: string; columnId?: string }) {
                     </label>
                     <label>
                       Default
-                      <input className="input mono" value={c.default ?? ''} placeholder="e.g. now()" onChange={(e) => updCol(c.id, (x) => void (x.default = e.target.value || undefined), `cdef-${c.id}`)} />
+                      <input className={`input mono ${dif('default')}`} value={c.default ?? ''} placeholder="e.g. now()" onChange={(e) => updCol(c.id, (x) => void (x.default = e.target.value || undefined), `cdef-${c.id}`)} />
+                      {cmp && <OtherValue cmp={cmp} change={ch('default')} />}
                     </label>
                     <label>
                       Check
-                      <input className="input mono" value={c.check ?? ''} placeholder="e.g. price > 0" onChange={(e) => updCol(c.id, (x) => void (x.check = e.target.value || undefined), `cchk-${c.id}`)} />
+                      <input className={`input mono ${dif('check')}`} value={c.check ?? ''} placeholder="e.g. price > 0" onChange={(e) => updCol(c.id, (x) => void (x.check = e.target.value || undefined), `cchk-${c.id}`)} />
+                      {cmp && <OtherValue cmp={cmp} change={ch('check')} />}
                     </label>
                     <label>
                       Identity
@@ -457,7 +472,8 @@ function TableInspector({ id, columnId }: { id: string; columnId?: string }) {
                     </label>
                     <label>
                       Comment
-                      <textarea className="input" rows={2} value={c.comment ?? ''} onChange={(e) => updCol(c.id, (x) => void (x.comment = e.target.value || undefined), `ccom-${c.id}`)} />
+                      <textarea className={`input ${dif('comment')}`} rows={2} value={c.comment ?? ''} onChange={(e) => updCol(c.id, (x) => void (x.comment = e.target.value || undefined), `ccom-${c.id}`)} />
+                      {cmp && <OtherValue cmp={cmp} change={ch('comment')} />}
                     </label>
                     <div className="row">
                       <button className="btn sm" disabled={i === 0} onClick={() => upd((t) => void t.columns.splice(i - 1, 0, ...t.columns.splice(i, 1)))}>
@@ -483,8 +499,10 @@ function TableInspector({ id, columnId }: { id: string; columnId?: string }) {
                   </div>
                 )}
               </div>
+              </Fragment>
             );
           })}
+          {cmp?.absentBefore.get('')?.map((r) => <AbsentColumn key={`absent-${r.name}`} cmp={cmp} row={r} />)}
         </div>
         <form
           className="quick-add"
@@ -505,31 +523,38 @@ function TableInspector({ id, columnId }: { id: string; columnId?: string }) {
           References <span className="count">{outgoing.length}</span>
         </div>
         {outgoing.map((r) => (
-          <div key={r.id} className="rel-row">
+          <div key={r.id} className={`rel-row ${cmp?.relKinds.has(r.id) ? `cmp-${cmp.relKinds.get(r.id)}` : ''}`}>
             <button className="link mono" onClick={() => useStore.getState().visit(() => useStore.getState().select({ kind: 'relation', id: r.id }))}>
               {cname(id, r.from.columns[0])} → {tname(r.to.table)}.{cname(r.to.table, r.to.columns[0])}
             </button>
             <select className="input xs" title="ON DELETE" value={r.onDelete} onChange={(e) => commit((d) => void (d.relations.find((x) => x.id === r.id)!.onDelete = e.target.value as FkAction))}>
               {FK_ACTIONS.map((a) => <option key={a}>{a}</option>)}
             </select>
+            {cmp?.relKinds.has(r.id) && <PresenceNote cmp={cmp} kind={cmp.relKinds.get(r.id)!} own />}
           </div>
         ))}
+        {cmp?.otherRels.filter((r) => r.outgoing).map((r) => <AbsentRel key={r.rel.id} cmp={cmp} r={r} />)}
         <div className="row">
           <select className="input grow" value={fkTarget} onChange={(e) => { setFkTarget(e.target.value); if (e.target.value) addFk(e.target.value); }}>
             <option value="">+ Reference another table…</option>
             {schema.tables.filter((t) => t.id !== id).sort((a, b) => a.name.localeCompare(b.name)).map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
           </select>
         </div>
-        {incoming.length > 0 && (
+        {(incoming.length > 0 || otherIncoming.length > 0) && (
           <>
             <div className="section-title">
               Referenced by <span className="count">{incoming.length}</span>
             </div>
             <div className="chips">
               {incoming.map((r) => (
-                <button key={r.id} className="chip chip-btn" onClick={() => fly(r.from.table)}>
+                <button key={r.id} className={`chip chip-btn ${cmp?.relKinds.has(r.id) ? `chip-cmp cmp-${cmp.relKinds.get(r.id)}` : ''}`} title={cmp?.relKinds.has(r.id) ? `${cmp.relKinds.get(r.id) === 'added' ? 'New' : 'Dropped'}: not in ${cmp.other}` : undefined} onClick={() => fly(r.from.table)}>
                   {tname(r.from.table)}.{cname(r.from.table, r.from.columns[0])}
                 </button>
+              ))}
+              {cmp && otherIncoming.map((r) => (
+                <span key={r.rel.id} className={`chip mono chip-absent cmp-${cmp.otherKind}`} title={`${cmp.otherKind === 'added' ? 'New' : 'Dropped'}: only in ${cmp.other}`}>
+                  {cmp.otherKind === 'added' ? '+' : '−'} {r.label}
+                </span>
               ))}
             </div>
           </>
@@ -543,7 +568,7 @@ function TableInspector({ id, columnId }: { id: string; columnId?: string }) {
           </button>
         </div>
         {table.indexes.map((ix) => (
-          <div key={ix.id} className="index-card">
+          <div key={ix.id} className={`index-card ${cmp?.ownIndexes.has(ix.id) ? `cmp-${cmp.ownIndexKind}` : ''}`}>
             <div className="row">
               <input className="ghost-input mono grow" value={ix.name} onChange={(e) => upd((t) => void (t.indexes.find((x) => x.id === ix.id)!.name = e.target.value), `ixn-${ix.id}`)} />
               <button className={`flag ${ix.unique ? 'is-on' : ''}`} onClick={() => upd((t) => void (t.indexes.find((x) => x.id === ix.id)!.unique = !ix.unique))}>
@@ -560,8 +585,10 @@ function TableInspector({ id, columnId }: { id: string; columnId?: string }) {
               <IndexColumns value={ix.columns} onChange={(cols) => upd((t) => void (t.indexes.find((x) => x.id === ix.id)!.columns = cols), `ixc-${ix.id}`)} />
             </div>
             <input className="input mono small" placeholder="WHERE (partial index)…" value={ix.where ?? ''} onChange={(e) => upd((t) => void (t.indexes.find((x) => x.id === ix.id)!.where = e.target.value || undefined), `ixw-${ix.id}`)} />
+            {cmp?.ownIndexes.has(ix.id) && <PresenceNote cmp={cmp} kind={cmp.ownIndexKind} own />}
           </div>
         ))}
+        {cmp?.otherIndexes.map((ix) => <AbsentIndex key={`other-${ix.id}`} cmp={cmp} ix={ix} />)}
 
         {table.constraints.length > 0 && (
           <>

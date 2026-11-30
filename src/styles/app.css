@@ -26,6 +26,7 @@
   --edge: #7d869c;
   --ok: #4ade80;
   --warn: #fbbf24;
+  --warn-ink: #1a1203;
   --err: #f87171;
   --pk: #fbbf24;
   --enum: #f0abfc;
@@ -63,6 +64,7 @@
   --edge: #8e95a6;
   --ok: #16a34a;
   --warn: #d97706;
+  --warn-ink: #ffffff;
   --err: #dc2626;
   --pk: #d97706;
   --enum: #c026d3;
@@ -368,6 +370,54 @@ textarea.input { height: auto; padding: 7px 9px; resize: vertical; line-height: 
 .d-removed { color: var(--err); }
 .d-changed { color: var(--warn); }
 .diff-table .diff-line { color: inherit; }
+.cmp-banner { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 9px; border: 1px solid var(--line); color: var(--text-dim); }
+.cmp-banner.cmp-changed { border-color: color-mix(in srgb, var(--warn) 40%, transparent); background: color-mix(in srgb, var(--warn) 6%, transparent); }
+.cmp-banner.cmp-added { border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
+.cmp-banner.cmp-removed { border-color: color-mix(in srgb, var(--err) 40%, transparent); }
+.cmp-banner b { color: var(--text); }
+.cmp-counts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-weight: 600; }
+.cmp-counts .btn.is-on { border-color: var(--warn); color: var(--warn); }
+/* a column, index or foreign key that differs from the compared version, marked in place */
+.col.cmp-added, .col.cmp-removed, .col.cmp-changed, .index-card.cmp-added, .index-card.cmp-removed, .rel-row.cmp-added, .rel-row.cmp-removed {
+  box-shadow: inset 3px 0 0 var(--cmp); background: color-mix(in srgb, var(--cmp) 7%, transparent); border-radius: 8px;
+}
+.cmp-added { --cmp: var(--ok); }
+.cmp-removed { --cmp: var(--err); }
+.cmp-changed { --cmp: var(--warn); }
+.col.cmp-changed.is-open, .col.cmp-added.is-open, .col.cmp-removed.is-open { background: color-mix(in srgb, var(--cmp) 7%, var(--hover)); }
+.col-absent { opacity: .85; }
+.col-absent .col-name, .col-absent .col-type { padding: 0 4px; }
+.col-absent.cmp-removed .col-name, .col-absent.cmp-removed .col-type { text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--err) 70%, transparent); }
+.col-absent.cmp-removed .col-name { color: var(--err); }
+.col-absent.cmp-added .col-name { color: var(--ok); font-style: italic; }
+.col-absent .flag { pointer-events: none; }
+/* foreign keys and indexes that differ carry their "new / dropped" note inside the tinted block */
+.rel-row.cmp-added, .rel-row.cmp-removed { flex-wrap: wrap; row-gap: 0; padding: 3px 8px 3px 10px; }
+.rel-row.cmp-added:not(.col-absent), .rel-row.cmp-removed:not(.col-absent) { padding-right: 0; }
+/* "new" / "dropped" take the green / red of their block; "was" / "becomes" stay yellow */
+.cmp-added > .col-other .col-other-src, .cmp-removed > .col-other .col-other-src { color: var(--cmp); }
+.rel-row > .col-other { flex-basis: 100%; padding: 0 0 2px; }
+.index-card > .col-other { padding: 0 2px; }
+.index-card.col-absent { border-style: dashed; }
+.ix-absent-name { padding: 0 6px; }
+.ix-absent-def { padding: 0 6px; color: var(--text-dim); overflow-wrap: anywhere; }
+.chip-cmp { border-color: var(--cmp); color: var(--cmp); background: color-mix(in srgb, var(--cmp) 8%, transparent); }
+.chip-absent { border: 1px dashed var(--cmp); color: var(--cmp); background: color-mix(in srgb, var(--cmp) 8%, transparent); }
+/* the control holding a value that differs: buttons go yellow (solid when on, tinted when off), fields get a yellow wash */
+.is-diff { border-radius: 5px; }
+.flag.is-diff, .icon-btn.is-diff { color: var(--warn); background: color-mix(in srgb, var(--warn) 20%, transparent); border: 1px solid var(--warn); }
+.flag.is-diff.is-on, .icon-btn.is-diff.pk-on { color: var(--warn-ink); background: var(--warn); border-color: transparent; }
+.col-row .icon-btn.is-diff { opacity: 1; }
+.ghost-input.is-diff, .input.is-diff { background: color-mix(in srgb, var(--warn) 14%, transparent); border-color: color-mix(in srgb, var(--warn) 65%, transparent); }
+.col-other { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding: 0 6px 4px 30px; font-size: 11px; line-height: 1.4; color: var(--text-faint); }
+label > .col-other, .inspector-body > .col-other { padding-left: 2px; margin-top: -2px; }
+.col-other-src { font-weight: 650; color: var(--warn); }
+.col-other-pair { display: inline-flex; gap: 4px; align-items: baseline; }
+.col-other-k { color: var(--text-faint); }
+.col-other-val { overflow-wrap: anywhere; }
+.col-other-val.is-old { color: var(--err); text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--err) 55%, transparent); }
+.col-other-val.is-new { color: var(--ok); }
+.col-other-in { font-style: italic; }
 .code { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: color-mix(in srgb, var(--panel-solid) 60%, transparent); }
 .sqlpane-editor.code { border: 0; border-radius: 0; background: transparent; }
 .code-small { max-height: 320px; overflow: auto; }

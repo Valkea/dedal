@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { produce } from 'immer';
 import { describe, expect, it } from 'vitest';
-import { diffGhosts, diffMarks, diffSchemas, migrationSql } from '../src/analysis/diff';
+import { diffGhosts, diffMarks, diffSchemas, mergedColumns, migrationSql } from '../src/analysis/diff';
 import { joinSql, shortestPath } from '../src/analysis/graph';
 import { lintSchema } from '../src/analysis/lint';
 import { generateSql } from '../src/sql/generator';
@@ -77,7 +77,10 @@ describe('diff marks', () => {
     expect(names(newer, m.columns)).toEqual(['added:a.fresh', 'added:a.more', 'changed:a.kept']);
     expect([...m.relations.values()]).toEqual(['added']);
     expect(newer.relations.some((r) => m.relations.has(r.id))).toBe(true);
-    expect(m.absentCols.get(newer.tables[0].id)).toEqual({ kind: 'removed', count: 1 });
+    const absent = m.absentCols.get(newer.tables[0].id)!;
+    expect([absent.kind, absent.columns.map((c) => c.name)]).toEqual(['removed', ['gone']]);
+    const kept = newer.tables[0].columns.find((c) => c.name === 'kept')!;
+    expect(m.colChanges.get(kept.id)).toEqual([{ field: 'type', before: 'text', after: 'varchar(9)' }]);
   });
 
   it('marks the older side with what was removed and changed, when the drawing is the older one', () => {
@@ -86,7 +89,18 @@ describe('diff marks', () => {
     expect(names(older, m.columns)).toEqual(['changed:a.kept', 'removed:a.gone']);
     expect([...m.relations.values()]).toEqual(['removed']);
     expect(older.relations.some((r) => m.relations.has(r.id))).toBe(true);
-    expect(m.absentCols.get(older.tables[0].id)).toEqual({ kind: 'added', count: 2 });
+    const absent = m.absentCols.get(older.tables[0].id)!;
+    expect([absent.kind, absent.columns.map((c) => c.name)]).toEqual(['added', ['fresh', 'more']]);
+  });
+
+  it('lists both versions of a table as one, dropped columns back where they stood', () => {
+    const t = d.tables.find((x) => x.name === 'a')!;
+    const rows = mergedColumns(t.base, t.current);
+    expect(rows.map((r) => `${r.kind}:${r.name}`)).toEqual(['same:id', 'removed:gone', 'changed:kept', 'added:fresh', 'added:more']);
+    expect(rows[2].changes).toEqual([{ field: 'type', before: 'text', after: 'varchar(9)' }]);
+    // one side only: every column is new (or gone)
+    expect(mergedColumns(undefined, t.current).every((r) => r.kind === 'added')).toBe(true);
+    expect(mergedColumns(t.base, undefined).every((r) => r.kind === 'removed')).toBe(true);
   });
 
   it('gives the tables only the compared version has, with their foreign keys tied to the drawn tables', () => {

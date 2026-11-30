@@ -426,6 +426,7 @@ export function Canvas() {
           lit: !!path?.rels && path.tables.has(t.id),
           diff: diff?.tables.get(t.id),
           colDiff: diff?.columns,
+          colChanges: diff?.colChanges,
           absentCols: diff?.absentCols.get(t.id),
           issues: issueCount.get(t.id),
           selectedColumn: selection?.kind === 'table' && selection.id === t.id ? selection.columnId : undefined,
