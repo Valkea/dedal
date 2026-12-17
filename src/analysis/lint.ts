@@ -280,7 +280,8 @@ export function issuesMarkdown(title: string, issues: Issue[], importNotes: { li
     .filter((s) => counts[s])
     .map((s) => `${counts[s]} ${SEV_WORD[s]}${counts[s] > 1 ? 's' : ''}`)
     .join(', ');
-  const out = [`# ${title} (PostgreSQL)`, '', tally || 'No issues from the health checks.'];
+  const out = [`# ${title} (PostgreSQL)`];
+  if (issues.length || !importNotes.length) out.push('', tally || 'No issues from the health checks.');
   if (importNotes.length) {
     out.push('', '## Problems in the imported SQL');
     for (const d of importNotes) out.push(`- Line ${d.line}: ${d.message}`);

@@ -442,6 +442,8 @@ function HealthTab() {
   const counts = { error: 0, warning: 0, info: 0 };
   for (const i of issues) counts[i.severity]++;
   const importNotes = importDiags.filter((d) => d.severity !== 'info');
+  const title = `Schema health issues in ${schemaName}`;
+  const copy = async (md: string) => (await copyText(md)) && useStore.getState().toast('Issues copied');
 
   return (
     <div className="stack">
@@ -457,7 +459,7 @@ function HealthTab() {
           <button
             className="icon-btn"
             title="Copy the issues as Markdown, to paste to a coding assistant"
-            onClick={async () => (await copyText(issuesMarkdown(`Schema health issues in ${schemaName}`, issues, importNotes))) && useStore.getState().toast('Issues copied')}
+            onClick={() => copy(issuesMarkdown(title, issues, importNotes))}
           >
             <Copy size={15} />
           </button>
@@ -469,6 +471,9 @@ function HealthTab() {
             <span className="sev sev-warning" />
             <span className="grow">From the imported SQL</span>
             <span className="count">{importNotes.length}</span>
+            <button className="icon-btn sm" title="Copy these problems as Markdown" onClick={() => copy(issuesMarkdown(title, [], importNotes))}>
+              <Copy size={13} />
+            </button>
             <button className="icon-btn sm" title="Dismiss" onClick={() => useStore.getState().set({ importDiagnostics: [] })}>
               <X size={13} />
             </button>
@@ -501,6 +506,16 @@ function HealthTab() {
                   <Wand2 size={12} /> Fix all
                 </button>
               )}
+              <button
+                className="icon-btn sm"
+                title="Copy these issues as Markdown"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  copy(issuesMarkdown(title, list));
+                }}
+              >
+                <Copy size={13} />
+              </button>
             </div>
             {isOpen &&
               list.map((i) => (
