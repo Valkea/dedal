@@ -237,6 +237,7 @@ export function CompareBanner({ cmp }: { cmp: TableCompareInfo }) {
         {counts.changed > 0 && <span className="d-changed">~{counts.changed} changed</span>}
         {(td.indexesAdded.length > 0 || td.indexesRemoved.length > 0) && <span className="d-changed">indexes</span>}
         {td.commentChanged && <span className="d-changed">comment</span>}
+        {td.pkOrderChanged && <span className="d-changed">key order</span>}
         <span className="grow" />
         <button className={`btn sm ${ddl === 'older' ? 'is-on' : ''}`} onClick={() => setDdl(ddl === 'older' ? null : 'older')} title={`CREATE TABLE in ${drawnNewer ? other : 'this drawing'}`}>
           Older DDL

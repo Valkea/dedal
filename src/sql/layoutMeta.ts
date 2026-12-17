@@ -1,7 +1,7 @@
-// Layout metadata that SQL can't express (positions, groups, notes, colours),
-// carried inside downloaded .sql files as a trailing comment block.
+// Layout metadata that SQL can't express (positions, groups, notes, colours, ignored
+// health issues), carried inside downloaded .sql files as a trailing comment block.
 
-import type { Group, Note, Schema, TableStatus, ViewMode } from '../model/types';
+import type { Group, IgnoredIssue, Note, Schema, TableStatus, ViewMode } from '../model/types';
 import { packJson, unpackJson } from '../share/codec';
 
 interface TableMeta {
@@ -20,6 +20,7 @@ interface LayoutMeta {
   g: Group[];
   notes: (Omit<Note, 'attachedTo'> & { a?: string })[];
   t: Record<string, TableMeta>;
+  i?: IgnoredIssue[];
 }
 
 const key = (name: string, schema?: string) => (schema ? `${schema}.${name}` : name);
@@ -36,6 +37,7 @@ export function encodeLayout(schema: Schema): string {
     }),
     t: {},
   };
+  if (schema.ignored?.length) meta.i = schema.ignored;
   for (const t of schema.tables) {
     const m: TableMeta = { x: Math.round(t.x), y: Math.round(t.y) };
     if (t.groupId) m.g = t.groupId;
@@ -74,6 +76,7 @@ export function applyLayout(schema: Schema, blob: string): boolean {
     if (m.p !== undefined) t.portal = !!m.p;
     placed = true;
   }
+  if (meta.i?.length) schema.ignored = meta.i;
   schema.notes = (meta.notes ?? []).map(({ a, ...n }) => ({ ...n, attachedTo: a ? byKey.get(a)?.id : undefined }));
   return placed;
 }

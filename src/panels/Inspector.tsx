@@ -16,6 +16,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { issuesMarkdown } from '../analysis/lint';
 import { uid } from '../model/ids';
 import { NOTE_COLORS, PALETTE } from '../model/palette';
+import { renameColumn, renameIndex, renameTable } from '../model/rename';
 import type { Column, FkAction, Schema, Table } from '../model/types';
 import { relationDDL, tableDDL } from '../sql/generator';
 import { BUILTIN_TYPES, canonicalType, EXTENSIONS, FK_ACTIONS, isSerial } from '../sql/pg';
@@ -192,10 +193,10 @@ function TableInspector({ id, columnId }: { id: string; columnId?: string }) {
       const t = d.tables.find((x) => x.id === id);
       if (t) fn(t, d);
     }, key);
-  const updCol = (cid: string, fn: (c: Column, t: Table) => void, key?: string) =>
-    upd((t) => {
+  const updCol = (cid: string, fn: (c: Column, t: Table, d: Schema) => void, key?: string) =>
+    upd((t, d) => {
       const c = t.columns.find((x) => x.id === cid);
-      if (c) fn(c, t);
+      if (c) fn(c, t, d);
     }, key);
 
   const outgoing = schema.relations.filter((r) => r.from.table === id);
@@ -299,7 +300,7 @@ function TableInspector({ id, columnId }: { id: string; columnId?: string }) {
       </Head>
       <div className="inspector-body">
         <div className="row">
-          <input className="input title-input grow" value={table.name} onChange={(e) => upd((t) => void (t.name = e.target.value), `tname-${id}`)} spellCheck={false} />
+          <input className="input title-input grow" value={table.name} onChange={(e) => upd((t, d) => renameTable(d, t, e.target.value), `tname-${id}`)} spellCheck={false} />
         </div>
         {cmp && <CompareBanner cmp={cmp} />}
         <div className="row wrap">
@@ -400,16 +401,16 @@ function TableInspector({ id, columnId }: { id: string; columnId?: string }) {
               {cmp?.absentBefore.get(c.id)?.map((r) => <AbsentColumn key={`absent-${r.name}`} cmp={cmp} row={r} />)}
               <div className={`col ${open ? 'is-open' : ''} ${columnId === c.id ? 'is-target' : ''} ${row && row.kind !== 'same' ? `cmp-${row.kind}` : ''}`} data-ins-col={c.id}>
                 <div className="col-row">
-                  <button className={`icon-btn sm ${c.pk ? 'pk-on' : 'muted'} ${dif('primary key')}`} title="Primary key" onClick={() => updCol(c.id, (x) => { x.pk = !x.pk; if (x.pk) x.nullable = false; })}>
+                  <button className={`icon-btn sm ${c.pk ? 'pk-on' : 'muted'} ${dif('primary key')}`} title="Primary key" onClick={() => updCol(c.id, (x, t) => {
+                    x.pk = !x.pk;
+                    if (x.pk) x.nullable = false;
+                    else if (t.pkOrder) t.pkOrder = t.pkOrder.filter((n) => n !== x.name);
+                  })}>
                     <KeyRound size={13} />
                   </button>
                   <input className="ghost-input mono col-name" value={c.name} spellCheck={false} onChange={(e) => {
                     const v = e.target.value;
-                    updCol(c.id, (x, t) => {
-                      for (const ix of t.indexes) ix.columns = ix.columns.map((n) => (n === x.name ? v : n));
-                      for (const k of t.constraints) if (k.columns) k.columns = k.columns.map((n) => (n === x.name ? v : n));
-                      x.name = v;
-                    }, `cname-${c.id}`);
+                    updCol(c.id, (x, t, d) => renameColumn(d, t, x, v), `cname-${c.id}`);
                   }} />
                   <TypePicker
                     className={`ghost-input mono col-type ${fkCols.has(c.id) ? 'is-fk' : en ? 'is-enum' : ''} ${dif('type')}`}
@@ -579,7 +580,7 @@ function TableInspector({ id, columnId }: { id: string; columnId?: string }) {
         {table.indexes.map((ix) => (
           <div key={ix.id} className={`index-card ${cmp?.ownIndexes.has(ix.id) ? `cmp-${cmp.ownIndexKind}` : ''}`}>
             <div className="row">
-              <input className="ghost-input mono grow" value={ix.name} onChange={(e) => upd((t) => void (t.indexes.find((x) => x.id === ix.id)!.name = e.target.value), `ixn-${ix.id}`)} />
+              <input className="ghost-input mono grow" value={ix.name} onChange={(e) => upd((t, d) => renameIndex(d, t, t.indexes.find((x) => x.id === ix.id)!, e.target.value), `ixn-${ix.id}`)} />
               <button className={`flag ${ix.unique ? 'is-on' : ''}`} onClick={() => upd((t) => void (t.indexes.find((x) => x.id === ix.id)!.unique = !ix.unique))}>
                 U
               </button>
@@ -593,6 +594,11 @@ function TableInspector({ id, columnId }: { id: string; columnId?: string }) {
               </select>
               <IndexColumns value={ix.columns} onChange={(cols) => upd((t) => void (t.indexes.find((x) => x.id === ix.id)!.columns = cols), `ixc-${ix.id}`)} />
             </div>
+            {(ix.include?.length || ix.nullsNotDistinct || ix.with) && (
+              <div className="mono small muted">
+                {[ix.include?.length && `INCLUDE (${ix.include.join(', ')})`, ix.nullsNotDistinct && 'NULLS NOT DISTINCT', ix.with && `WITH (${ix.with})`].filter(Boolean).join(' · ')}
+              </div>
+            )}
             <input className="input mono small" placeholder="WHERE (partial index)…" value={ix.where ?? ''} onChange={(e) => upd((t) => void (t.indexes.find((x) => x.id === ix.id)!.where = e.target.value || undefined), `ixw-${ix.id}`)} />
             {cmp?.ownIndexes.has(ix.id) && <PresenceNote cmp={cmp} kind={cmp.ownIndexKind} own />}
           </div>
@@ -611,7 +617,7 @@ function TableInspector({ id, columnId }: { id: string; columnId?: string }) {
                     <Trash2 size={12} />
                   </button>
                 </div>
-                <div className="mono small muted">{k.kind === 'unique' ? `(${k.columns?.join(', ')})` : k.expr}</div>
+                <div className="mono small muted">{k.kind === 'unique' ? `${k.nullsNotDistinct ? 'NULLS NOT DISTINCT ' : ''}(${k.columns?.join(', ')})` : k.expr}</div>
               </div>
             ))}
           </>

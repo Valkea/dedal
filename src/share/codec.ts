@@ -65,6 +65,7 @@ export function decodeSchema(packed: string): Schema {
     notes: (s.notes ?? []).map((n) => ({ ...n, x: n.x ?? 0, y: n.y ?? 0 })),
     raw: s.raw ?? [],
     view: s.view,
+    ignored: s.ignored,
   };
   return schema;
 }

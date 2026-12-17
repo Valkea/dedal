@@ -1,7 +1,7 @@
 // Model → PostgreSQL DDL. Output is deterministic and readable: extensions,
 // enums, tables (+ comments, indexes), then foreign keys, then raw statements.
 
-import type { Schema, Table } from '../model/types';
+import { primaryKey, type Schema, type Table } from '../model/types';
 import { encodeLayout } from './layoutMeta';
 import { baseTypeName, qualified, quoteIdent, quoteLiteral } from './pg';
 
@@ -22,7 +22,7 @@ function indexColumn(expr: string, table: Table): string {
 }
 
 export function tableDDL(table: Table, schema: Schema): string {
-  const pkCols = table.columns.filter((c) => c.pk);
+  const pkCols = primaryKey(table);
   const inlinePk = pkCols.length === 1 && !table.pkName;
   const width = Math.max(0, ...table.columns.map((c) => quoteIdent(c.name).length));
   const lines: string[] = [];
@@ -39,11 +39,11 @@ export function tableDDL(table: Table, schema: Schema): string {
   }
   if (pkCols.length && !inlinePk) {
     const name = table.pkName ? `CONSTRAINT ${quoteIdent(table.pkName)} ` : '';
-    lines.push(`  ${name}PRIMARY KEY (${pkCols.map((c) => quoteIdent(c.name)).join(', ')})`);
+    lines.push(`  ${name}PRIMARY KEY (${pkCols.map(quoteIdent).join(', ')})`);
   }
   for (const k of table.constraints) {
     const name = k.name ? `CONSTRAINT ${quoteIdent(k.name)} ` : '';
-    if (k.kind === 'unique') lines.push(`  ${name}UNIQUE (${(k.columns ?? []).map(quoteIdent).join(', ')})`);
+    if (k.kind === 'unique') lines.push(`  ${name}UNIQUE${k.nullsNotDistinct ? ' NULLS NOT DISTINCT' : ''} (${(k.columns ?? []).map(quoteIdent).join(', ')})`);
     else if (k.kind === 'check') lines.push(`  ${name}CHECK (${k.expr})`);
     else lines.push(`  ${name}${k.expr}`);
   }
@@ -59,10 +59,13 @@ export function tableDDL(table: Table, schema: Schema): string {
 
 export function indexDDL(table: Table, i: Table['indexes'][number]): string {
   const using = i.method ? ` USING ${i.method}` : '';
+  const include = i.include?.length ? ` INCLUDE (${i.include.map(quoteIdent).join(', ')})` : '';
+  const nulls = i.nullsNotDistinct ? ' NULLS NOT DISTINCT' : '';
+  const params = i.with ? ` WITH (${i.with})` : '';
   const where = i.where ? ` WHERE ${i.where}` : '';
   return `CREATE ${i.unique ? 'UNIQUE ' : ''}INDEX ${quoteIdent(i.name)} ON ${qualified(table.name, table.schema)}${using} (${i.columns
     .map((c) => indexColumn(c, table))
-    .join(', ')})${where};`;
+    .join(', ')})${include}${nulls}${params}${where};`;
 }
 
 export function relationDDL(schema: Schema, relId: string): string | null {

@@ -3,7 +3,9 @@ import { produce } from 'immer';
 import { describe, expect, it } from 'vitest';
 import { diffGhosts, diffMarks, diffSchemas, mergedColumns, migrationSql } from '../src/analysis/diff';
 import { joinSql, shortestPath } from '../src/analysis/graph';
-import { issuesMarkdown, lintSchema } from '../src/analysis/lint';
+import { ignoreIssue, issuesMarkdown, lintSchema, splitIgnored, unignoreIssue } from '../src/analysis/lint';
+import { renameColumn, renameIndex, renameTable } from '../src/model/rename';
+import { decodeSchema, encodeSchema } from '../src/share/codec';
 import { generateSql } from '../src/sql/generator';
 import { applyLayout } from '../src/sql/layoutMeta';
 import { parseSql } from '../src/sql/parser';
@@ -60,6 +62,139 @@ describe('lint', () => {
     expect(after['fk-missing-index']).toBeUndefined();
     expect(after['redundant-index']).toBeUndefined();
     expect(after['double-escaped-comment']).toBeUndefined();
+  });
+});
+
+describe('index checks', () => {
+  const lint = (sql: string) => lintSchema(parseSql(sql).schema);
+  const messages = (sql: string, rule: string) => lint(sql).filter((i) => i.rule === rule).map((i) => i.message);
+  const PARENT = 'CREATE TABLE p (id int PRIMARY KEY, a int, b int, UNIQUE (a, b));';
+
+  it('reads an index as covered only by one that starts with the same columns in the same order', () => {
+    expect(messages('CREATE TABLE t (id int PRIMARY KEY, a int, b int, c int); CREATE INDEX t_ab ON t (a, b); CREATE INDEX t_bac ON t (b, a, c);', 'redundant-index')).toEqual([]);
+    expect(messages('CREATE TABLE t (id int PRIMARY KEY, a int, b int); CREATE INDEX t_a ON t (a); CREATE INDEX t_ab ON t (a, b);', 'redundant-index')).toEqual([
+      't_a on t(a) is already covered by t_ab',
+    ]);
+  });
+
+  it('flags the second of two identical indexes only, so Fix all keeps one', () => {
+    const { schema } = parseSql('CREATE TABLE t (id int PRIMARY KEY, a int); CREATE INDEX i1 ON t (a); CREATE INDEX i2 ON t (a);');
+    const issues = lintSchema(schema).filter((i) => i.rule === 'redundant-index');
+    expect(issues.map((i) => i.message)).toEqual(['i2 on t(a) duplicates i1']);
+    const fixed = produce(schema, (d) => issues.forEach((i) => i.fix!.apply(d)));
+    expect(fixed.tables[0].indexes.map((i) => i.name)).toEqual(['i1']);
+  });
+
+  it('keeps an index with INCLUDE unless another one also holds those columns', () => {
+    const base = 'CREATE TABLE t (id int PRIMARY KEY, a int, b int, x int);';
+    expect(messages(`${base} CREATE INDEX t_a ON t (a) INCLUDE (x); CREATE INDEX t_ab ON t (a, b);`, 'redundant-index')).toEqual([]);
+    expect(messages(`${base} CREATE INDEX t_a ON t (a) INCLUDE (x); CREATE INDEX t_ax ON t (a, x);`, 'redundant-index')).toEqual(['t_a on t(a) is already covered by t_ax']);
+    // the plain one is the redundant one, whichever comes first
+    expect(messages(`${base} CREATE INDEX t_a ON t (a); CREATE INDEX t_ai ON t (a) INCLUDE (x);`, 'redundant-index')).toEqual(['t_a on t(a) is already covered by t_ai']);
+    expect(messages(`${base} CREATE INDEX t_ai ON t (a) INCLUDE (x); CREATE INDEX t_a ON t (a);`, 'redundant-index')).toEqual(['t_a on t(a) is already covered by t_ai']);
+  });
+
+  it('compares sort order and operator class as written when looking for redundant indexes', () => {
+    // a text_pattern_ops index serves LIKE 'x%', which the plain (a, b) can't
+    expect(messages('CREATE TABLE t (id int PRIMARY KEY, a text, b int); CREATE INDEX t_a ON t (a text_pattern_ops); CREATE INDEX t_ab ON t (a, b);', 'redundant-index')).toEqual([]);
+  });
+
+  it('takes the primary key in key order, not column order', () => {
+    const sql = `CREATE TABLE u (id int PRIMARY KEY); CREATE TABLE r (id int PRIMARY KEY);
+      CREATE TABLE ur (user_id int REFERENCES u, role_id int REFERENCES r, PRIMARY KEY (role_id, user_id));`;
+    expect(messages(sql, 'fk-missing-index')).toEqual(['ur(user_id) → u: no index starts with user_id — joins and ON DELETE checks scan the table']);
+    expect(messages(`${sql} CREATE INDEX ur_role ON ur (role_id); CREATE INDEX ur_user ON ur (user_id);`, 'redundant-index')).toEqual([
+      'ur_role on ur(role_id) is already covered by PRIMARY KEY',
+    ]);
+  });
+
+  it('counts an index for a foreign key whatever its sort order or operator class, and its columns in any order', () => {
+    const fk = (index: string) => messages(`${PARENT} CREATE TABLE t (id int PRIMARY KEY, a int, b int, FOREIGN KEY (a, b) REFERENCES p (a, b)); ${index}`, 'fk-missing-index');
+    expect(fk('CREATE INDEX t_ba ON t (b, a);')).toEqual([]);
+    expect(fk('CREATE INDEX t_ab ON t (a DESC NULLS LAST, b int4_ops);')).toEqual([]);
+    expect(fk('CREATE INDEX t_ab ON t ("a" DESC, b);')).toEqual([]);
+    expect(fk('CREATE INDEX t_ab ON t (a COLLATE "C", b);')).toHaveLength(1);
+    expect(fk('CREATE INDEX t_ab ON t ((a + 0), b);')).toHaveLength(1);
+    expect(fk('CREATE INDEX t_a ON t (a);')).toHaveLength(1);
+  });
+
+  it('counts a partial index for a foreign key when its WHERE only excludes NULL keys', () => {
+    const fk = (index: string) =>
+      messages(`CREATE TABLE p (id int PRIMARY KEY); CREATE TABLE t (id int PRIMARY KEY, p_id int REFERENCES p, gone boolean); ${index}`, 'fk-missing-index');
+    expect(fk('CREATE INDEX t_p ON t (p_id) WHERE p_id IS NOT NULL;')).toEqual([]);
+    expect(fk('CREATE INDEX t_p ON t (p_id) WHERE ("p_id" is not null);')).toEqual([]);
+    expect(fk('CREATE INDEX t_p ON t (p_id) WHERE NOT gone;')).toHaveLength(1);
+    expect(fk('CREATE INDEX t_p ON t (p_id) WHERE p_id IS NOT NULL OR gone;')).toHaveLength(1);
+    expect(fk('CREATE INDEX t_p ON t (p_id) WHERE p_id IS NOT NULL AND gone;')).toHaveLength(1);
+    expect(fk('CREATE INDEX t_p ON t USING hash (p_id);')).toEqual([]);
+    expect(fk('CREATE INDEX t_p ON t USING gin (p_id);')).toHaveLength(1);
+  });
+
+  it('flags an INCLUDE column the table lacks', () => {
+    expect(messages('CREATE TABLE t (id int PRIMARY KEY, a int); CREATE INDEX t_a ON t (a) INCLUDE (nope);', 'unknown-index-column')).toEqual([
+      'Index t_a references unknown column nope',
+    ]);
+  });
+});
+
+describe('ignored issues', () => {
+  const SQL = `CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE t (id int PRIMARY KEY, p_id int REFERENCES p, "Name" text);
+    CREATE INDEX t_id ON t (id);`;
+  const fkIssue = (s: ReturnType<typeof parseSql>['schema']) => lintSchema(s).find((i) => i.rule === 'fk-missing-index')!;
+
+  it('hides an ignored issue and finds it again after a SQL round trip and in a share link', () => {
+    const { schema } = parseSql(SQL);
+    const ignored = produce(schema, (d) => ignoreIssue(d, fkIssue(schema).subject));
+    const split = splitIgnored(lintSchema(ignored), ignored.ignored);
+    expect(split.ignored.map((i) => i.rule)).toEqual(['fk-missing-index']);
+    expect(split.active.some((i) => i.rule === 'fk-missing-index')).toBe(false);
+    expect(split.stale).toEqual([]);
+
+    const back = parseSql(generateSql(ignored, { embedLayout: true }));
+    applyLayout(back.schema, back.layoutBlob!);
+    expect(splitIgnored(lintSchema(back.schema), back.schema.ignored).ignored.map((i) => i.rule)).toEqual(['fk-missing-index']);
+    expect(decodeSchema(encodeSchema(ignored)).ignored).toEqual(ignored.ignored);
+
+    const restored = produce(ignored, (d) => unignoreIssue(d, fkIssue(schema).subject));
+    expect(restored.ignored).toBeUndefined();
+  });
+
+  it('never ignores an error', () => {
+    const { schema } = parseSql('CREATE TABLE p (id int, code int); CREATE TABLE t (id int PRIMARY KEY, c int REFERENCES p (code));');
+    const err = lintSchema(schema).find((i) => i.rule === 'fk-target-not-unique')!;
+    const s = produce(schema, (d) => ignoreIssue(d, err.subject));
+    expect(splitIgnored(lintSchema(s), s.ignored).active).toContainEqual(expect.objectContaining({ rule: 'fk-target-not-unique' }));
+  });
+
+  it('carries the entries along when a table, column or index is renamed in Dedal', () => {
+    const { schema } = parseSql(SQL);
+    const subjects = lintSchema(schema).filter((i) => ['fk-missing-index', 'mixed-case', 'redundant-index'].includes(i.rule)).map((i) => i.subject);
+    expect(subjects).toHaveLength(3);
+    const s = produce(schema, (d) => {
+      subjects.forEach((x) => ignoreIssue(d, x));
+      const t = d.tables[1];
+      renameTable(d, t, 'things');
+      renameColumn(d, t, t.columns[1], 'parent_id');
+      renameIndex(d, t, t.indexes[0], 'things_id');
+    });
+    const split = splitIgnored(lintSchema(s), s.ignored);
+    expect(split.ignored.map((i) => i.rule).sort()).toEqual(['fk-missing-index', 'mixed-case', 'redundant-index']);
+    expect(split.stale).toEqual([]);
+  });
+
+  it('lists an entry whose issue is gone as stale instead of dropping it', () => {
+    const { schema } = parseSql(SQL);
+    const s = produce(schema, (d) => ignoreIssue(d, fkIssue(schema).subject));
+    const indexed = produce(s, (d) => void d.tables[1].indexes.push({ id: 'x', name: 't_p', columns: ['p_id'], unique: false }));
+    expect(splitIgnored(lintSchema(indexed), indexed.ignored).stale).toEqual([{ rule: 'fk-missing-index', table: 't', columns: ['p_id'] }]);
+  });
+
+  it('applies the mixed-case fix to the key order too', () => {
+    const { schema } = parseSql('CREATE TABLE t ("B" int, a int, PRIMARY KEY (a, "B"), c int);');
+    const mixed = lintSchema(schema).find((i) => i.rule === 'mixed-case')!;
+    const fixed = produce(schema, (d) => mixed.fix!.apply(d));
+    expect(generateSql(fixed)).toContain('PRIMARY KEY (a, b)');
   });
 });
 
@@ -129,6 +264,19 @@ describe('diff marks', () => {
     expect(r.kind).toBe('removed');
     expect(r.tables.map((t) => t.name)).toEqual(['old_only']);
     expect(r.relations[0].to.table).toBe(newer.tables[0]);
+  });
+});
+
+describe('diff of keys and index options', () => {
+  it('sees a primary key put in another order, and an index that gained INCLUDE', () => {
+    const older = parseSql('CREATE TABLE t (a int, b int, x int, PRIMARY KEY (a, b)); CREATE INDEX t_x ON t (x);').schema;
+    const newer = parseSql('CREATE TABLE t (a int, b int, x int, PRIMARY KEY (b, a)); CREATE INDEX t_x ON t (x) INCLUDE (a);').schema;
+    const d = diffSchemas(older, newer);
+    expect(d.tables[0]).toMatchObject({ kind: 'changed', pkOrderChanged: true, columns: [] });
+    expect(d.tables[0].indexesAdded.map((i) => i.include)).toEqual([['a']]);
+    const sql = migrationSql(older, newer, d);
+    expect(sql).toContain('-- Primary key of t is now (b, a), was (a, b)');
+    expect(sql).toContain('CREATE INDEX t_x ON t (x) INCLUDE (a);');
   });
 });
 

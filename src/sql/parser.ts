@@ -3,8 +3,8 @@
 // everything else verbatim so a round trip never silently drops SQL.
 
 import { uid } from '../model/ids';
-import type { Column, FkAction, Index, Relation, Schema, Table } from '../model/types';
-import { emptySchema } from '../model/types';
+import type { Column, FkAction, Index, Relation, Schema, Table, TableConstraint } from '../model/types';
+import { emptySchema, primaryKey } from '../model/types';
 import { lex, splitStatements, type Tok } from './lexer';
 import { baseTypeName, isBuiltinType } from './pg';
 
@@ -274,8 +274,13 @@ export function parseSql(src: string): ParseResult {
         col.nullable = false;
         if (constraintName) table.pkName = constraintName;
       } else if (c.acceptKw('unique')) {
-        c.acceptKw('nulls', 'not', 'distinct') || c.acceptKw('nulls', 'distinct');
-        col.unique = true;
+        if (c.acceptKw('nulls', 'not', 'distinct')) {
+          // the column flag can't say NULLS NOT DISTINCT, so keep it as a constraint
+          table.constraints.push({ id: uid(), name: constraintName, kind: 'unique', columns: [col.name], nullsNotDistinct: true });
+        } else {
+          c.acceptKw('nulls', 'distinct');
+          col.unique = true;
+        }
       } else if (c.isKw('check')) {
         c.next();
         col.check = c.parens().text;
@@ -330,29 +335,36 @@ export function parseSql(src: string): ParseResult {
     if (c.acceptKw('constraint')) name = c.ident().name;
     if (c.acceptKw('primary', 'key')) {
       const cols = identList(c.parens().toks);
+      const known: string[] = [];
       for (const cn of cols) {
         const col = table.columns.find((x) => x.name === cn);
         if (col) {
           col.pk = true;
           col.nullable = false;
+          known.push(cn);
         } else diag(startTok, `PRIMARY KEY references unknown column "${cn}"`, 'warning');
       }
+      const inColumnOrder = table.columns.filter((x) => x.pk).map((x) => x.name);
+      if (known.some((cn, k) => inColumnOrder[k] !== cn)) table.pkOrder = known;
       if (name) table.pkName = name;
       c.until((cc) => cc.isOp(','));
       return true;
     }
     if (c.acceptKw('unique')) {
-      c.acceptKw('nulls', 'not', 'distinct') || c.acceptKw('nulls', 'distinct');
+      const nullsNotDistinct = c.acceptKw('nulls', 'not', 'distinct');
+      if (!nullsNotDistinct) c.acceptKw('nulls', 'distinct');
       const cols = identList(c.parens().toks);
       c.until((cc) => cc.isOp(','));
-      if (cols.length === 1 && !name) {
+      if (cols.length === 1 && !name && !nullsNotDistinct) {
         const col = table.columns.find((x) => x.name === cols[0]);
         if (col) {
           col.unique = true;
           return true;
         }
       }
-      table.constraints.push({ id: uid(), name, kind: 'unique', columns: cols });
+      const k: TableConstraint = { id: uid(), name, kind: 'unique', columns: cols };
+      if (nullsNotDistinct) k.nullsNotDistinct = true;
+      table.constraints.push(k);
       return true;
     }
     if (c.acceptKw('check')) {
@@ -435,18 +447,26 @@ export function parseSql(src: string): ParseResult {
       p.length === 1 && (p[0].t === 'id' || p[0].t === 'qid') ? p[0].v : src.slice(p[0].start, p[p.length - 1].end).replace(/\s+/g, ' '),
     );
     let where: string | undefined;
+    let include: string[] | undefined;
+    let params: string | undefined;
+    let nullsNotDistinct = false;
     while (!c.done) {
       if (c.acceptKw('where')) {
         const w = c.until(() => false);
         where = c.text(w[0], w[w.length - 1]).replace(/\s+/g, ' ');
-      } else if (c.acceptKw('include') || c.acceptKw('with')) c.parens();
+      } else if (c.acceptKw('include')) include = identList(c.parens().toks);
+      else if (c.acceptKw('with')) params = c.parens().text.replace(/\s+/g, ' ');
       else if (c.acceptKw('tablespace')) c.next();
-      else if (c.acceptKw('nulls', 'not', 'distinct') || c.acceptKw('nulls', 'distinct')) continue;
+      else if (c.acceptKw('nulls', 'not', 'distinct')) nullsNotDistinct = true;
+      else if (c.acceptKw('nulls', 'distinct')) continue;
       else throw new ParseError('Unsupported index option', c.peek());
     }
     if (!name) name = `${tname}_${columns.map((x) => x.replace(/\W+/g, '_')).join('_')}_idx`;
     const idx: Index = { id: uid(), name, columns, unique };
     if (method && method !== 'btree') idx.method = method;
+    if (include?.length) idx.include = include;
+    if (nullsNotDistinct) idx.nullsNotDistinct = true;
+    if (params) idx.with = params;
     if (where) idx.where = where;
     table.indexes.push(idx);
   };
@@ -613,7 +633,7 @@ export function parseSql(src: string): ParseResult {
       diag(pr.tok, `Foreign key references unknown table "${pr.toName}"`, 'error');
       continue;
     }
-    const toColNames = pr.toCols.length ? pr.toCols : target.columns.filter((x) => x.pk).map((x) => x.name);
+    const toColNames = pr.toCols.length ? pr.toCols : primaryKey(target);
     const fromCols = pr.fromCols.map((n) => pr.fromTable.columns.find((x) => x.name === n));
     const toCols = toColNames.map((n) => target.columns.find((x) => x.name === n));
     if (fromCols.some((x) => !x) || toCols.some((x) => !x) || fromCols.length !== toCols.length) {

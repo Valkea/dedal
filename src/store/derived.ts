@@ -3,13 +3,19 @@
 import { useMemo } from 'react';
 import { diffGhosts, diffMarks, diffSchemas } from '../analysis/diff';
 import { hopDistances, shortestPath } from '../analysis/graph';
-import { lintSchema } from '../analysis/lint';
+import { lintSchema, splitIgnored } from '../analysis/lint';
 import { CARD_W, cardHeight } from '../layout/geometry';
 import { portalHubs, useStore, type Hub } from './store';
 
-export function useIssues() {
+/** Health issues, split into the ones to show and the ones the schema ignores. */
+export function useHealth() {
   const schema = useStore((s) => s.schema);
-  return useMemo(() => lintSchema(schema), [schema]);
+  return useMemo(() => splitIgnored(lintSchema(schema), schema.ignored), [schema]);
+}
+
+/** Health issues that aren't ignored. */
+export function useIssues() {
+  return useHealth().active;
 }
 
 /** The comparison from the older schema to the newer: the loaded one is the older unless swapped. */

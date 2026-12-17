@@ -1,7 +1,8 @@
 // Schema health checks. Each issue can carry a quick fix that mutates an immer draft.
 
 import { uid } from '../model/ids';
-import type { Schema, Table } from '../model/types';
+import { renameColumn, renameEnum } from '../model/rename';
+import { primaryKey, tableRef, type IgnoredIssue, type Schema, type Table } from '../model/types';
 import { baseTypeName, canonicalType, extensionForType, isBuiltinType, RESERVED } from '../sql/pg';
 
 export type Severity = 'error' | 'warning' | 'info';
@@ -13,6 +14,8 @@ export interface Issue {
   message: string;
   tableId?: string;
   columnId?: string;
+  /** What the issue is about, by name: how an ignored issue is recognised. */
+  subject: IgnoredIssue;
   fix?: { label: string; apply: (draft: Schema) => void };
 }
 
@@ -36,28 +39,141 @@ export const RULE_LABELS: Record<string, string> = {
   'orphan-table': 'Unconnected tables',
 };
 
-const pkCols = (t: Table) => t.columns.filter((c) => c.pk).map((c) => c.name);
+/** An index, or the index behind a primary key or unique constraint, as the checks see it. */
+interface IndexLike {
+  name: string;
+  /** Entries as written: column names, or raw text for `a DESC`, `lower(a)`… */
+  cols: string[];
+  unique: boolean;
+  /** Position in the table's indexes; -1 for a key or constraint. */
+  pos: number;
+  include: string[];
+  method?: string;
+  where?: string;
+}
 
-/** Leading-column sets that an index-like structure provides. */
-function indexPrefixes(t: Table): { cols: string[]; unique: boolean; name: string; plain: boolean }[] {
-  const out: { cols: string[]; unique: boolean; name: string; plain: boolean }[] = [];
-  const pk = pkCols(t);
-  if (pk.length) out.push({ cols: pk, unique: true, name: 'PRIMARY KEY', plain: true });
-  for (const c of t.columns) if (c.unique && !(c.pk && pk.length === 1)) out.push({ cols: [c.name], unique: true, name: `UNIQUE(${c.name})`, plain: true });
-  for (const k of t.constraints) if (k.kind === 'unique' && k.columns) out.push({ cols: k.columns, unique: true, name: k.name ?? `UNIQUE(${k.columns.join(', ')})`, plain: true });
-  for (const i of t.indexes) out.push({ cols: i.columns, unique: i.unique, name: i.name, plain: !i.where && (!i.method || i.method === 'btree') });
+function indexLikes(t: Table): IndexLike[] {
+  const out: IndexLike[] = [];
+  const key = { unique: true, pos: -1, include: [] };
+  const pk = primaryKey(t);
+  if (pk.length) out.push({ ...key, cols: pk, name: 'PRIMARY KEY' });
+  for (const c of t.columns) if (c.unique && !(c.pk && pk.length === 1)) out.push({ ...key, cols: [c.name], name: `UNIQUE(${c.name})` });
+  for (const k of t.constraints) if (k.kind === 'unique' && k.columns) out.push({ ...key, cols: k.columns, name: k.name ?? `UNIQUE(${k.columns.join(', ')})` });
+  t.indexes.forEach((i, pos) => out.push({ name: i.name, cols: i.columns, unique: i.unique, pos, include: i.include ?? [], method: i.method, where: i.where }));
   return out;
 }
 
-function covers(prefix: string[], fk: string[]): boolean {
-  if (prefix.length < fk.length) return false;
-  const lead = new Set(prefix.slice(0, fk.length));
-  return fk.every((c) => lead.has(c));
+/** A B-tree over every row: the planner can use it for any condition on its leading columns. */
+const isPlain = (p: IndexLike) => !p.where && (!p.method || p.method === 'btree');
+
+/** `cols` are the first entries of `p`, in this order: a query on `cols` alone, or a sort by them, can use it. */
+const leadsWith = (p: string[], cols: string[]) => p.length >= cols.length && cols.every((c, k) => p[k] === c);
+
+/** `cols` are the first entries of `p`, in any order: enough for an equality lookup on all of them. */
+function leadsWithSet(p: string[], cols: string[]): boolean {
+  if (p.length < cols.length) return false;
+  const lead = new Set(p.slice(0, cols.length));
+  return cols.every((c) => lead.has(c));
+}
+
+/** `"My Col"` → My Col, `MyCol` → mycol, as PostgreSQL folds an unquoted name. */
+const identName = (raw: string) => (raw.startsWith('"') ? raw.slice(1, -1).replace(/""/g, '"') : raw.toLowerCase());
+
+const IDENT = String.raw`("(?:[^"]|"")+"|[A-Za-z_][\w$]*)`;
+
+/**
+ * The column an index entry looks up, without its sort order or operator class: `a DESC` and
+ * `a text_pattern_ops` → a. Undefined for an expression, or a COLLATE, which doesn't serve the column's `=`.
+ */
+function entryColumn(entry: string, colNames: Set<string>): string | undefined {
+  if (colNames.has(entry)) return entry;
+  const m = new RegExp(`^${IDENT}\\s+(.+)$`).exec(entry);
+  if (!m) return undefined;
+  const rest = m[2].toLowerCase().split(/\s+/);
+  let k = 0;
+  if (/^[a-z_][\w$.]*$/.test(rest[k]) && !['asc', 'desc', 'nulls', 'collate'].includes(rest[k])) k++; // operator class
+  if (rest[k] === 'asc' || rest[k] === 'desc') k++;
+  if (rest[k] === 'nulls' && (rest[k + 1] === 'first' || rest[k + 1] === 'last')) k += 2;
+  return k === rest.length ? identName(m[1]) : undefined;
+}
+
+/** Drop parentheses around the whole of `s`: `((a))` → a, but `(a) AND (b)` stays. */
+function unwrap(s: string): string {
+  let t = s.trim();
+  while (t.startsWith('(') && t.endsWith(')')) {
+    let depth = 0;
+    for (let k = 0; k < t.length - 1; k++) {
+      if (t[k] === '(') depth++;
+      else if (t[k] === ')') depth--;
+      if (depth === 0) return t;
+    }
+    t = t.slice(1, -1).trim();
+  }
+  return t;
+}
+
+/** A partial index's WHERE holds for every row a lookup by `cols` can match: it is only `col IS NOT NULL` on those columns, joined by AND. */
+function onlyNotNull(where: string, cols: string[]): boolean {
+  return unwrap(where)
+    .split(/\s+and\s+/i)
+    .every((term) => {
+      const m = new RegExp(`^${IDENT}\\s+is\\s+not\\s+null$`, 'i').exec(unwrap(term));
+      return !!m && cols.includes(identName(m[1]));
+    });
+}
+
+/** `p` lets PostgreSQL find rows by equality on all of `cols`, as joins and the foreign key's ON DELETE checks do. */
+function servesLookup(p: IndexLike, cols: string[], colNames: Set<string>): boolean {
+  if (p.method === 'hash' ? cols.length !== 1 : p.method && p.method !== 'btree') return false;
+  if (p.where && !onlyNotNull(p.where, cols)) return false;
+  return leadsWithSet(p.cols.map((e) => entryColumn(e, colNames) ?? ''), cols);
+}
+
+/** `p` answers every query `i` answers, `i` being a plain non-unique index: same leading entries in order, and its INCLUDE columns. */
+function coversIndex(p: IndexLike, i: IndexLike): boolean {
+  return isPlain(p) && leadsWith(p.cols, i.cols) && i.include.every((x) => p.cols.includes(x) || p.include.includes(x));
+}
+
+const sameList = (a: string[] = [], b: string[] = []) => a.length === b.length && a.every((x, k) => b[k] === x);
+
+export function sameSubject(a: IgnoredIssue, b: IgnoredIssue): boolean {
+  return a.rule === b.rule && a.table === b.table && a.index === b.index && a.enum === b.enum && sameList(a.columns, b.columns);
+}
+
+/** Issues split into those to show and those the schema ignores, plus ignore entries that match no issue any more. Errors can't be ignored. */
+export function splitIgnored(issues: Issue[], ignored: IgnoredIssue[] = []): { active: Issue[]; ignored: Issue[]; stale: IgnoredIssue[] } {
+  const active: Issue[] = [];
+  const hidden: Issue[] = [];
+  const used = new Set<IgnoredIssue>();
+  for (const i of issues) {
+    const hit = i.severity !== 'error' ? ignored.find((x) => sameSubject(x, i.subject)) : undefined;
+    if (hit) {
+      used.add(hit);
+      hidden.push(i);
+    } else active.push(i);
+  }
+  return { active, ignored: hidden, stale: ignored.filter((x) => !used.has(x)) };
+}
+
+export function ignoreIssue(d: Schema, subject: IgnoredIssue) {
+  if (!(d.ignored ?? []).some((x) => sameSubject(x, subject))) d.ignored = [...(d.ignored ?? []), { ...subject }];
+}
+
+export function unignoreIssue(d: Schema, subject: IgnoredIssue) {
+  d.ignored = (d.ignored ?? []).filter((x) => !sameSubject(x, subject));
+  if (!d.ignored.length) delete d.ignored;
+}
+
+/** An ignore entry in words, for one whose issue is gone: `FK columns without index: orders(user_id)`. */
+export function describeIgnored(x: IgnoredIssue): string {
+  const what = x.enum ? `enum ${x.enum}` : `${x.table ?? ''}${x.index ? ` index ${x.index}` : ''}${x.columns?.length ? `(${x.columns.join(', ')})` : ''}`;
+  return `${RULE_LABELS[x.rule] ?? x.rule}: ${what}`;
 }
 
 export function lintSchema(schema: Schema): Issue[] {
   const issues: Issue[] = [];
-  const add = (i: Omit<Issue, 'id'>) => issues.push({ ...i, id: `${i.rule}:${i.tableId ?? ''}:${i.columnId ?? ''}:${issues.length}` });
+  const add = ({ subject, ...i }: Omit<Issue, 'id' | 'subject'> & { subject: Omit<IgnoredIssue, 'rule'> }) =>
+    issues.push({ ...i, subject: { rule: i.rule, ...subject }, id: `${i.rule}:${i.tableId ?? ''}:${i.columnId ?? ''}:${issues.length}` });
   const byId = new Map(schema.tables.map((t) => [t.id, t]));
   const enumNames = new Set(schema.enums.map((e) => e.name));
   const extNames = new Set(schema.extensions.map((e) => e.name));
@@ -71,16 +187,18 @@ export function lintSchema(schema: Schema): Issue[] {
   const seenTables = new Map<string, string>();
   for (const t of schema.tables) {
     const k = `${t.schema ?? ''}.${t.name}`;
-    if (seenTables.has(k)) add({ rule: 'duplicate-name', severity: 'error', message: `Table name "${t.name}" is used twice`, tableId: t.id });
+    const table = tableRef(t);
+    if (seenTables.has(k)) add({ rule: 'duplicate-name', severity: 'error', message: `Table name "${t.name}" is used twice`, tableId: t.id, subject: { table } });
     seenTables.set(k, t.id);
 
-    if (!t.columns.length) add({ rule: 'no-columns', severity: 'error', message: `${t.name} has no columns`, tableId: t.id });
+    if (!t.columns.length) add({ rule: 'no-columns', severity: 'error', message: `${t.name} has no columns`, tableId: t.id, subject: { table } });
     else if (!t.columns.some((c) => c.pk))
-      add({ rule: 'no-primary-key', severity: 'warning', message: `${t.name} has no primary key`, tableId: t.id });
+      add({ rule: 'no-primary-key', severity: 'warning', message: `${t.name} has no primary key`, tableId: t.id, subject: { table } });
 
     const seenCols = new Set<string>();
     for (const c of t.columns) {
-      if (seenCols.has(c.name)) add({ rule: 'duplicate-name', severity: 'error', message: `${t.name}.${c.name} is defined twice`, tableId: t.id, columnId: c.id });
+      const subject = { table, columns: [c.name] };
+      if (seenCols.has(c.name)) add({ rule: 'duplicate-name', severity: 'error', message: `${t.name}.${c.name} is defined twice`, tableId: t.id, columnId: c.id, subject });
       seenCols.add(c.name);
       const base = baseTypeName(c.type);
       if (enumNames.has(base)) usedEnums.add(base);
@@ -93,10 +211,11 @@ export function lintSchema(schema: Schema): Issue[] {
             message: `${t.name}.${c.name} uses ${base}, which needs the ${ext.label} extension`,
             tableId: t.id,
             columnId: c.id,
+            subject,
             fix: { label: `Enable ${ext.label}`, apply: (d) => void (d.extensions.some((e) => e.name === ext.name) || d.extensions.push({ name: ext.name })) },
           });
         } else if (!ext) {
-          add({ rule: 'unknown-type', severity: 'warning', message: `${t.name}.${c.name}: unknown type "${base}"`, tableId: t.id, columnId: c.id });
+          add({ rule: 'unknown-type', severity: 'warning', message: `${t.name}.${c.name}: unknown type "${base}"`, tableId: t.id, columnId: c.id, subject });
         }
       }
       if (c.comment?.includes("''")) {
@@ -106,6 +225,7 @@ export function lintSchema(schema: Schema): Issue[] {
           message: `${t.name}.${c.name} comment contains '' — probably escaped twice by an export`,
           tableId: t.id,
           columnId: c.id,
+          subject,
           fix: {
             label: "Replace '' with '",
             apply: (d) => {
@@ -122,30 +242,28 @@ export function lintSchema(schema: Schema): Issue[] {
           message: `${t.name}.${c.name} has upper-case letters, so it must always be double-quoted`,
           tableId: t.id,
           columnId: c.id,
+          subject,
           fix: {
             label: `Rename to ${c.name.toLowerCase()}`,
             apply: (d) => {
               const tt = d.tables.find((x) => x.id === t.id);
               const col = tt?.columns.find((x) => x.id === c.id);
-              if (!tt || !col) return;
-              const old = col.name;
-              col.name = old.toLowerCase();
-              for (const i of tt.indexes) i.columns = i.columns.map((x) => (x === old ? col.name : x));
-              for (const k of tt.constraints) if (k.columns) k.columns = k.columns.map((x) => (x === old ? col.name : x));
+              if (tt && col) renameColumn(d, tt, col, col.name.toLowerCase());
             },
           },
         });
       }
       if (RESERVED.has(c.name.toLowerCase()))
-        add({ rule: 'reserved-word', severity: 'info', message: `${t.name}.${c.name} is a reserved word in PostgreSQL`, tableId: t.id, columnId: c.id });
+        add({ rule: 'reserved-word', severity: 'info', message: `${t.name}.${c.name} is a reserved word in PostgreSQL`, tableId: t.id, columnId: c.id, subject });
     }
-    if (RESERVED.has(t.name.toLowerCase())) add({ rule: 'reserved-word', severity: 'info', message: `Table name ${t.name} is a reserved word`, tableId: t.id });
+    if (RESERVED.has(t.name.toLowerCase())) add({ rule: 'reserved-word', severity: 'info', message: `Table name ${t.name} is a reserved word`, tableId: t.id, subject: { table } });
     if (t.comment?.includes("''")) {
       add({
         rule: 'double-escaped-comment',
         severity: 'info',
         message: `${t.name} comment contains '' — probably escaped twice by an export`,
         tableId: t.id,
+        subject: { table },
         fix: {
           label: "Replace '' with '",
           apply: (d) => {
@@ -157,21 +275,27 @@ export function lintSchema(schema: Schema): Issue[] {
     }
 
     // indexes
-    const prefixes = indexPrefixes(t);
+    const likes = indexLikes(t);
     const colNames = new Set(t.columns.map((c) => c.name));
-    for (const i of t.indexes) {
-      for (const ic of i.columns) {
+    t.indexes.forEach((i, pos) => {
+      for (const ic of [...i.columns, ...(i.include ?? [])]) {
         if (/^[A-Za-z_][\w$]*$/.test(ic) && !colNames.has(ic))
-          add({ rule: 'unknown-index-column', severity: 'error', message: `Index ${i.name} references unknown column ${ic}`, tableId: t.id });
+          add({ rule: 'unknown-index-column', severity: 'error', message: `Index ${i.name} references unknown column ${ic}`, tableId: t.id, subject: { table, index: i.name, columns: [ic] } });
       }
-      if (i.unique || i.where || (i.method && i.method !== 'btree')) continue;
-      const better = prefixes.find((p) => p.name !== i.name && p.plain && covers(p.cols, i.columns) && (p.cols.length > i.columns.length || p.unique));
+      const self = likes.find((p) => p.pos === pos)!;
+      if (i.unique || !isPlain(self)) return;
+      // a longer, unique or wider index serves every query this one does; of two identical ones, the first is kept
+      const better = likes.find(
+        (p) => p.pos !== pos && coversIndex(p, self) && (p.cols.length > self.cols.length || p.unique || p.include.length > self.include.length || (p.pos >= 0 && p.pos < pos)),
+      );
       if (better) {
+        const same = !better.unique && better.cols.length === self.cols.length && better.include.length === self.include.length;
         add({
           rule: 'redundant-index',
           severity: 'info',
-          message: `${i.name} on ${t.name}(${i.columns.join(', ')}) is already covered by ${better.name}`,
+          message: `${i.name} on ${t.name}(${i.columns.join(', ')}) ${same ? 'duplicates' : 'is already covered by'} ${better.name}`,
           tableId: t.id,
+          subject: { table, index: i.name },
           fix: {
             label: `Drop ${i.name}`,
             apply: (d) => {
@@ -181,10 +305,10 @@ export function lintSchema(schema: Schema): Issue[] {
           },
         });
       }
-    }
+    });
 
     if (!connected.has(t.id) && schema.tables.length > 1)
-      add({ rule: 'orphan-table', severity: 'info', message: `${t.name} has no relationships`, tableId: t.id });
+      add({ rule: 'orphan-table', severity: 'info', message: `${t.name} has no relationships`, tableId: t.id, subject: { table } });
   }
 
   for (const r of schema.relations) {
@@ -194,11 +318,14 @@ export function lintSchema(schema: Schema): Issue[] {
     const fcols = r.from.columns.map((id) => from.columns.find((c) => c.id === id)!).filter(Boolean);
     const tcols = r.to.columns.map((id) => to.columns.find((c) => c.id === id)!).filter(Boolean);
     const label = `${from.name}(${fcols.map((c) => c.name).join(', ')}) → ${to.name}`;
+    const fnames = fcols.map((c) => c.name);
+    const subject = { table: tableRef(from), columns: fnames };
 
+    // PostgreSQL accepts a key or unique constraint on the referenced columns in any order
     const tnames = tcols.map((c) => c.name);
-    const targetUnique = indexPrefixes(to).some((p) => p.unique && p.plain && p.cols.length === tnames.length && covers(p.cols, tnames));
+    const targetUnique = indexLikes(to).some((p) => p.unique && isPlain(p) && p.cols.length === tnames.length && leadsWithSet(p.cols, tnames));
     if (!targetUnique)
-      add({ rule: 'fk-target-not-unique', severity: 'error', message: `${label}: referenced column(s) must be a primary key or unique`, tableId: from.id });
+      add({ rule: 'fk-target-not-unique', severity: 'error', message: `${label}: referenced column(s) must be a primary key or unique`, tableId: from.id, subject });
 
     fcols.forEach((fc, i) => {
       const tc = tcols[i];
@@ -210,20 +337,22 @@ export function lintSchema(schema: Schema): Issue[] {
           message: `${from.name}.${fc.name} is ${fc.type} but ${to.name}.${tc.name} is ${tc.type}`,
           tableId: from.id,
           columnId: fc.id,
+          subject: { table: subject.table, columns: [fc.name] },
         });
       }
     });
     if (r.onDelete === 'SET NULL' && fcols.some((c) => !c.nullable))
-      add({ rule: 'fk-set-null-not-null', severity: 'error', message: `${label}: ON DELETE SET NULL on a NOT NULL column`, tableId: from.id });
+      add({ rule: 'fk-set-null-not-null', severity: 'error', message: `${label}: ON DELETE SET NULL on a NOT NULL column`, tableId: from.id, subject });
 
-    const fnames = fcols.map((c) => c.name);
-    if (fnames.length && !indexPrefixes(from).some((p) => p.plain && covers(p.cols, fnames))) {
+    const colNames = new Set(from.columns.map((c) => c.name));
+    if (fnames.length && !indexLikes(from).some((p) => servesLookup(p, fnames, colNames))) {
       add({
         rule: 'fk-missing-index',
         severity: 'warning',
         message: `${label}: no index starts with ${fnames.join(', ')} — joins and ON DELETE checks scan the table`,
         tableId: from.id,
         columnId: fcols[0].id,
+        subject,
         fix: {
           label: 'Create index',
           apply: (d) => {
@@ -238,20 +367,19 @@ export function lintSchema(schema: Schema): Issue[] {
   }
 
   for (const e of schema.enums) {
-    if (new Set(e.values).size !== e.values.length) add({ rule: 'duplicate-enum-value', severity: 'error', message: `Enum ${e.name} has duplicate values` });
+    const subject = { enum: e.name };
+    if (new Set(e.values).size !== e.values.length) add({ rule: 'duplicate-enum-value', severity: 'error', message: `Enum ${e.name} has duplicate values`, subject });
     if (/[A-Z]/.test(e.name)) {
       add({
         rule: 'mixed-case',
         severity: 'info',
         message: `Enum ${e.name} has upper-case letters, so every reference must be double-quoted`,
+        subject,
         fix: {
           label: `Rename to ${e.name.toLowerCase()}`,
           apply: (d) => {
             const en = d.enums.find((x) => x.id === e.id);
-            if (!en) return;
-            const old = en.name;
-            en.name = old.toLowerCase();
-            for (const t of d.tables) for (const c of t.columns) if (baseTypeName(c.type) === old) c.type = c.type.replace(old, en.name);
+            if (en) renameEnum(d, en, en.name.toLowerCase());
           },
         },
       });
@@ -261,6 +389,7 @@ export function lintSchema(schema: Schema): Issue[] {
         rule: 'unused-enum',
         severity: 'info',
         message: `Enum ${e.name} is not used by any column`,
+        subject,
         fix: { label: 'Delete enum', apply: (d) => void (d.enums = d.enums.filter((x) => x.id !== e.id)) },
       });
     }

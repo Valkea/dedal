@@ -1,7 +1,7 @@
 // Structural diff between an older schema (base, e.g. v14) and a newer one (current, v15),
 // plus the ALTER script that migrates base → current.
 
-import type { Column, EnumType, Index, Relation, Schema, Table } from '../model/types';
+import { primaryKey, type Column, type EnumType, type Index, type Relation, type Schema, type Table } from '../model/types';
 import { enumDDL, formatType, indexDDL, tableDDL } from '../sql/generator';
 import { qualified, quoteIdent, quoteLiteral } from '../sql/pg';
 
@@ -24,6 +24,8 @@ export interface TableDiff {
   indexesAdded: Index[];
   indexesRemoved: Index[];
   commentChanged: boolean;
+  /** Same primary key columns, in another order (columns joining or leaving the key show on the columns). */
+  pkOrderChanged: boolean;
 }
 
 export interface SchemaDiff {
@@ -149,7 +151,14 @@ export function mergedColumns(base: Table | undefined, current: Table | undefine
   return out;
 }
 
-const idxSig = (i: Index) =>`${i.unique}|${i.method ?? ''}|${i.columns.join(',')}|${i.where ?? ''}`;
+const idxSig = (i: Index) =>
+  `${i.unique}|${i.method ?? ''}|${i.columns.join(',')}|${(i.include ?? []).join(',')}|${!!i.nullsNotDistinct}|${i.with ?? ''}|${i.where ?? ''}`;
+
+function pkOrderChanged(a: Table, b: Table): boolean {
+  const ka = primaryKey(a);
+  const kb = primaryKey(b);
+  return ka.length === kb.length && ka.every((n) => kb.includes(n)) && ka.some((n, k) => kb[k] !== n);
+}
 
 export function diffSchemas(base: Schema, current: Schema): SchemaDiff {
   const out: SchemaDiff = {
@@ -167,7 +176,7 @@ export function diffSchemas(base: Schema, current: Schema): SchemaDiff {
   for (const t of current.tables) {
     const b = baseTables.get(tkey(t));
     if (!b) {
-      out.tables.push({ name: t.name, kind: 'added', current: t, columns: [], indexesAdded: [], indexesRemoved: [], commentChanged: false });
+      out.tables.push({ name: t.name, kind: 'added', current: t, columns: [], indexesAdded: [], indexesRemoved: [], commentChanged: false, pkOrderChanged: false });
       continue;
     }
     const columns: ColumnChange[] = [];
@@ -185,11 +194,12 @@ export function diffSchemas(base: Schema, current: Schema): SchemaDiff {
     const indexesAdded = t.indexes.filter((i) => !bIdx.has(i.name) || idxSig(bIdx.get(i.name)!) !== idxSig(i));
     const indexesRemoved = b.indexes.filter((i) => !cIdx.has(i.name) || idxSig(cIdx.get(i.name)!) !== idxSig(i));
     const commentChanged = (t.comment ?? '') !== (b.comment ?? '');
-    if (columns.length || indexesAdded.length || indexesRemoved.length || commentChanged)
-      out.tables.push({ name: t.name, kind: 'changed', current: t, base: b, columns, indexesAdded, indexesRemoved, commentChanged });
+    const pkMoved = pkOrderChanged(b, t);
+    if (columns.length || indexesAdded.length || indexesRemoved.length || commentChanged || pkMoved)
+      out.tables.push({ name: t.name, kind: 'changed', current: t, base: b, columns, indexesAdded, indexesRemoved, commentChanged, pkOrderChanged: pkMoved });
   }
   for (const b of base.tables) {
-    if (!curTables.has(tkey(b))) out.tables.push({ name: b.name, kind: 'removed', base: b, columns: [], indexesAdded: [], indexesRemoved: [], commentChanged: false });
+    if (!curTables.has(tkey(b))) out.tables.push({ name: b.name, kind: 'removed', base: b, columns: [], indexesAdded: [], indexesRemoved: [], commentChanged: false, pkOrderChanged: false });
   }
 
   for (const e of current.enums) {
@@ -327,6 +337,8 @@ export function migrationSql(base: Schema, current: Schema, diff: SchemaDiff): s
           if (a.pk !== b.pk || (a.check ?? '') !== (b.check ?? '')) note(`Primary key / CHECK on ${d.name}.${c.name} changed — review manually.`);
         }
       }
+      if (d.pkOrderChanged)
+        note(`Primary key of ${d.name} is now (${primaryKey(d.current).join(', ')}), was (${primaryKey(d.base).join(', ')}) — recreate it manually.`);
       if (d.commentChanged) up.push(`COMMENT ON TABLE ${tq} IS ${d.current.comment ? quoteLiteral(d.current.comment) : 'NULL'};`);
       for (const i of d.indexesAdded) up.push(indexDDL(d.current, i));
     }

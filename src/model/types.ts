@@ -26,6 +26,12 @@ export interface Index {
   columns: string[];
   unique: boolean;
   method?: string;
+  /** Column names of `INCLUDE (…)`: stored in the index for index-only scans, not searchable. */
+  include?: string[];
+  /** `NULLS NOT DISTINCT` on a unique index: NULLs count as equal, so only one row may have them. */
+  nullsNotDistinct?: boolean;
+  /** Storage parameters of `WITH (…)`, as written (e.g. `fillfactor = 70`). */
+  with?: string;
   where?: string;
 }
 
@@ -36,6 +42,8 @@ export interface TableConstraint {
   columns?: string[];
   /** check: the boolean expression; raw: the full constraint text (EXCLUDE…). */
   expr?: string;
+  /** unique: `NULLS NOT DISTINCT`. */
+  nullsNotDistinct?: boolean;
 }
 
 export type TableStatus = 'draft' | 'deprecated';
@@ -49,6 +57,8 @@ export interface Table {
   indexes: Index[];
   constraints: TableConstraint[];
   pkName?: string;
+  /** Primary key column names in key order, set only when it differs from the columns' order. */
+  pkOrder?: string[];
   x: number;
   y: number;
   groupId?: string;
@@ -118,6 +128,29 @@ export interface Schema {
   /** Statements the parser keeps verbatim (views, functions, triggers…). */
   raw: string[];
   view?: ViewMode;
+  /** Health issues the user chose to ignore. */
+  ignored?: IgnoredIssue[];
+}
+
+/** A health issue the user chose to ignore, named by what it is about so it is recognised again after a SQL round trip. */
+export interface IgnoredIssue {
+  rule: string;
+  /** See tableRef. */
+  table?: string;
+  columns?: string[];
+  index?: string;
+  enum?: string;
+}
+
+/** A table's name, schema-qualified when it has a schema. */
+export const tableRef = (t: { name: string; schema?: string }) => (t.schema ? `${t.schema}.${t.name}` : t.name);
+
+/** Primary key column names in key order: pkOrder first, then any other key column in column order. */
+export function primaryKey(t: Table): string[] {
+  const flagged = t.columns.filter((c) => c.pk).map((c) => c.name);
+  if (!t.pkOrder?.length) return flagged;
+  const head = t.pkOrder.filter((n, k) => flagged.includes(n) && t.pkOrder!.indexOf(n) === k);
+  return [...head, ...flagged.filter((n) => !head.includes(n))];
 }
 
 export const emptySchema = (): Schema => ({

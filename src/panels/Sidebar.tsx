@@ -9,6 +9,7 @@ import {
   ChevronRight,
   Copy,
   Download,
+  EyeOff,
   GitCompareArrows,
   HeartPulse,
   ListOrdered,
@@ -26,13 +27,14 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { migrationSql } from '../analysis/diff';
 import { joinSql } from '../analysis/graph';
-import { issuesMarkdown, RULE_LABELS, type Issue } from '../analysis/lint';
+import { describeIgnored, issuesMarkdown, RULE_LABELS, unignoreIssue, type Issue } from '../analysis/lint';
 import { suggestGroups } from '../layout/cluster';
 import { CARD_W } from '../layout/geometry';
 import { uid } from '../model/ids';
 import { PALETTE } from '../model/palette';
+import { renameEnum } from '../model/rename';
 import { EXTENSIONS } from '../sql/pg';
-import { useDiff, useIssues, usePath } from '../store/derived';
+import { useDiff, useHealth, useIssues, usePath } from '../store/derived';
 import { newGroupColor, type SidebarTab, useStore } from '../store/store';
 import { copyText, download, pickFile, slug } from '../util/files';
 import { CodeEditor } from './CodeEditor';
@@ -366,13 +368,7 @@ function EnumCard({ id, usage, selected }: { id: string; usage: number; selected
     if (selected) ref.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   }, [selected]);
   if (!e) return null;
-  const rename = (name: string) =>
-    commit((d) => {
-      const en = d.enums.find((x) => x.id === id)!;
-      const old = en.name;
-      en.name = name;
-      for (const t of d.tables) for (const c of t.columns) if (c.type === old || c.type === `${old}[]`) c.type = c.type.replace(old, name);
-    }, `enum-name-${id}`);
+  const rename = (name: string) => commit((d) => renameEnum(d, d.enums.find((x) => x.id === id)!, name), `enum-name-${id}`);
   return (
     <div ref={ref} className={`enum-card ${selected ? 'is-selected' : ''}`} onClick={() => useStore.getState().select({ kind: 'enum', id })}>
       <div className="row">
@@ -425,12 +421,13 @@ function EnumCard({ id, usage, selected }: { id: string; usage: number; selected
 // ---------------------------------------------------------------- health
 
 function HealthTab() {
-  const issues = useIssues();
+  const { active: issues, ignored, stale } = useHealth();
   const schemaName = useStore((s) => s.schema.name);
   const importDiags = useStore((s) => s.importDiagnostics);
   const commit = useStore((s) => s.commit);
   const fly = useFly();
   const [open, setOpen] = useState<Set<string>>(new Set());
+  const [showIgnored, setShowIgnored] = useState(false);
   const byRule = useMemo(() => {
     const m = new Map<string, Issue[]>();
     for (const i of issues) {
@@ -524,6 +521,27 @@ function HealthTab() {
           </section>
         );
       })}
+      {(ignored.length > 0 || stale.length > 0) && (
+        <section className="rule">
+          <div className="rule-head" onClick={() => setShowIgnored(!showIgnored)}>
+            <EyeOff size={13} className="muted" />
+            <span className="grow">Ignored</span>
+            <span className="count">{ignored.length + stale.length}</span>
+          </div>
+          {showIgnored && ignored.map((i) => <IssueRow key={i.id} issue={i} dot ignored onClick={() => i.tableId && fly(i.tableId, i.columnId)} />)}
+          {showIgnored &&
+            stale.map((x) => (
+              <div key={describeIgnored(x)} className="issue">
+                <span className="grow">
+                  {describeIgnored(x)} <span className="muted">· no longer found</span>
+                </span>
+                <button className="icon-btn sm" title="Forget it" onClick={() => commit((d) => unignoreIssue(d, x))}>
+                  <X size={13} />
+                </button>
+              </div>
+            ))}
+        </section>
+      )}
       {!issues.length && !importNotes.length && <div className="empty">No issues. Nice schema.</div>}
     </div>
   );
@@ -725,6 +743,7 @@ function DiffTab() {
               {t.indexesAdded.map((i) => <div key={`+${i.name}`} className="diff-sub d-added">+ index {i.name}</div>)}
               {t.indexesRemoved.map((i) => <div key={`-${i.name}`} className="diff-sub d-removed">− index {i.name}</div>)}
               {t.commentChanged && <div className="diff-sub d-changed">~ comment</div>}
+              {t.pkOrderChanged && <div className="diff-sub d-changed">~ primary key order</div>}
             </div>
           ))}
         </section>
