@@ -3,7 +3,7 @@ import { produce } from 'immer';
 import { describe, expect, it } from 'vitest';
 import { diffGhosts, diffMarks, diffSchemas, mergedColumns, migrationSql } from '../src/analysis/diff';
 import { joinSql, shortestPath } from '../src/analysis/graph';
-import { lintSchema } from '../src/analysis/lint';
+import { issuesMarkdown, lintSchema } from '../src/analysis/lint';
 import { generateSql } from '../src/sql/generator';
 import { applyLayout } from '../src/sql/layoutMeta';
 import { parseSql } from '../src/sql/parser';
@@ -34,6 +34,18 @@ describe('lint', () => {
     const fixed = produce(schema, (d) => lintSchema(schema).forEach((i) => i.fix?.apply(d)));
     expect(fixed.extensions.map((e) => e.name)).toEqual(['ltree']);
     expect(fixed.tables[1].indexes.map((i) => i.columns)).toEqual([['a_id']]);
+  });
+
+  it('writes the issues as Markdown grouped by rule', () => {
+    const { schema } = parseSql(`
+      CREATE TABLE a (id bigint PRIMARY KEY);
+      CREATE TABLE b (id serial PRIMARY KEY, a_id integer REFERENCES a);
+    `);
+    const md = issuesMarkdown('Schema health issues', lintSchema(schema), [{ line: 3, message: 'Skipped statement' }]);
+    expect(md).toMatch(/^# Schema health issues \(PostgreSQL\)\n\n2 warnings\n/);
+    expect(md).toContain('## Problems in the imported SQL\n- Line 3: Skipped statement\n');
+    expect(md).toContain('## FK type mismatches (warning)\n- b.a_id is integer but a.id is bigint');
+    expect(md).toContain('— suggested fix: Create index');
   });
 
   it.runIf(has)('finds the known issues in the reference schema and the quick fixes clear them', () => {

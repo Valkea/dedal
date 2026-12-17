@@ -26,7 +26,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { migrationSql } from '../analysis/diff';
 import { joinSql } from '../analysis/graph';
-import { RULE_LABELS, type Issue } from '../analysis/lint';
+import { issuesMarkdown, RULE_LABELS, type Issue } from '../analysis/lint';
 import { suggestGroups } from '../layout/cluster';
 import { CARD_W } from '../layout/geometry';
 import { uid } from '../model/ids';
@@ -426,6 +426,7 @@ function EnumCard({ id, usage, selected }: { id: string; usage: number; selected
 
 function HealthTab() {
   const issues = useIssues();
+  const schemaName = useStore((s) => s.schema.name);
   const importDiags = useStore((s) => s.importDiagnostics);
   const commit = useStore((s) => s.commit);
   const fly = useFly();
@@ -446,12 +447,21 @@ function HealthTab() {
     <div className="stack">
       <div className="health-score">
         <div className={`score ${counts.error ? 'bad' : counts.warning ? 'meh' : 'good'}`}>{counts.error ? '!' : counts.warning ? '~' : '✓'}</div>
-        <div>
+        <div className="grow">
           <div>
             <b>{counts.error}</b> errors · <b>{counts.warning}</b> warnings · <b>{counts.info}</b> hints
           </div>
           <div className="muted small">Live checks over the whole schema. Click an item to jump to it.</div>
         </div>
+        {(issues.length > 0 || importNotes.length > 0) && (
+          <button
+            className="icon-btn"
+            title="Copy the issues as Markdown, to paste to a coding assistant"
+            onClick={async () => (await copyText(issuesMarkdown(`Schema health issues in ${schemaName}`, issues, importNotes))) && useStore.getState().toast('Issues copied')}
+          >
+            <Copy size={15} />
+          </button>
+        )}
       </div>
       {importNotes.length > 0 && (
         <section className="rule">

@@ -269,3 +269,27 @@ export function lintSchema(schema: Schema): Issue[] {
   const order: Record<Severity, number> = { error: 0, warning: 1, info: 2 };
   return issues.sort((a, b) => order[a.severity] - order[b.severity]);
 }
+
+const SEV_WORD: Record<Severity, string> = { error: 'error', warning: 'warning', info: 'hint' };
+
+/** Issues as Markdown, grouped by rule like the Health tab, to paste into a chat with a coding assistant. */
+export function issuesMarkdown(title: string, issues: Issue[], importNotes: { line: number; message: string }[] = []): string {
+  const counts = { error: 0, warning: 0, info: 0 };
+  for (const i of issues) counts[i.severity]++;
+  const tally = (['error', 'warning', 'info'] as const)
+    .filter((s) => counts[s])
+    .map((s) => `${counts[s]} ${SEV_WORD[s]}${counts[s] > 1 ? 's' : ''}`)
+    .join(', ');
+  const out = [`# ${title} (PostgreSQL)`, '', tally || 'No issues from the health checks.'];
+  if (importNotes.length) {
+    out.push('', '## Problems in the imported SQL');
+    for (const d of importNotes) out.push(`- Line ${d.line}: ${d.message}`);
+  }
+  const byRule = new Map<string, Issue[]>();
+  for (const i of issues) byRule.set(i.rule, [...(byRule.get(i.rule) ?? []), i]);
+  for (const [rule, list] of byRule) {
+    out.push('', `## ${RULE_LABELS[rule] ?? rule} (${SEV_WORD[list[0].severity]})`);
+    for (const i of list) out.push(`- ${i.message}${i.fix ? ` — suggested fix: ${i.fix.label}` : ''}`);
+  }
+  return out.join('\n') + '\n';
+}

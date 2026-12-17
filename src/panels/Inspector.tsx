@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { issuesMarkdown } from '../analysis/lint';
 import { uid } from '../model/ids';
 import { NOTE_COLORS, PALETTE } from '../model/palette';
 import type { Column, FkAction, Schema, Table } from '../model/types';
@@ -358,6 +359,14 @@ function TableInspector({ id, columnId }: { id: string; columnId?: string }) {
                 const n = issues.filter((i) => i.severity === sev).length;
                 return n > 0 && <span key={sev} className={`count count-${sev}`} title={`${n} ${sev}${n > 1 ? 's' : ''}`}>{n}</span>;
               })}
+              <span className="grow" />
+              <button
+                className="btn sm"
+                title="Copy the issues as Markdown, to paste to a coding assistant"
+                onClick={async (e) => { e.stopPropagation(); if (await copyText(issuesMarkdown(`Schema health issues on table ${table.name}`, issues))) useStore.getState().toast('Issues copied'); }}
+              >
+                <Copy size={12} /> Copy
+              </button>
             </div>
             {showIssues && <section className="rule">
               {issues.map((i) => (
